@@ -1,0 +1,10 @@
+# Godot-generated files
+.godot/
+*.tmp
+
+# Keep the Godot binary used to open this demo project local.
+/Godot.exe
+
+# Local editor settings
+.DS_Store
+Thumbs.db
