@@ -5,7 +5,7 @@ Open `changed_example.gd` in Godot's Script workspace and try the gutter rollbac
 This folder intentionally contains:
 
 - `changed_example.gd` — modified lines plus an added function and a deleted debug function
-- `untracked_example.gd` — `U` and added-line indicators
+- `untracked_example.gd` (and its `.uid`) — `U` and added-line indicators
 - `staged_example.gd` — staged new file with `A`
 - `renamed_new.gd` — renamed tracked file with `R`
 - `deleted_example.gd` — deleted tracked file, counted by Git even though FileSystem no longer has a file item

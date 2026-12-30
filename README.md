@@ -2,7 +2,7 @@
 
 A pure-GDScript editor add-on that brings VS Code-style Git change indicators to Godot 4.8. It currently implements exactly two features:
 
-1. **Script-editor gutter indicators and per-change rollback**
+1. **Script-editor gutter indicators and per-change rollback** (GDScript and native Shader Editor)
 2. **FileSystem file-status letters and inherited folder dots**
 
 No native DLL/GDExtension is needed. Git must be installed and available on `PATH`.

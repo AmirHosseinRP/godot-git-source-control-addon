@@ -74,6 +74,13 @@ func _process(delta: float) -> void:
 	_attachment_timer += delta
 	if _attachment_timer >= 1.0:
 		_attachment_timer = 0.0
+		var dark_theme := EditorInterface.get_editor_theme().get_color("font_color", "Editor").get_luminance() > 0.5
+		if dark_theme != _dark_theme:
+			_dark_theme = dark_theme
+			_tree_dot_textures.clear()
+			_update_tree()
+			if is_instance_valid(_overlay):
+				_overlay.queue_redraw()
 		if not is_instance_valid(_tree) or not is_instance_valid(_list) or not is_instance_valid(_overlay):
 			_attach_views()
 		if is_instance_valid(_tree):

@@ -58,6 +58,8 @@ func setup(editor: CodeEdit, repository_ref: RefCounted, resource_path: String) 
 	code_edit.text_changed.connect(_on_text_changed)
 	code_edit.gui_input.connect(_on_gui_input)
 	code_edit.mouse_exited.connect(_clear_hover)
+	code_edit.gutter_added.connect(_on_gutter_layout_changed)
+	code_edit.gutter_removed.connect(_on_gutter_layout_changed)
 	_create_controls()
 	request_baseline()
 
@@ -78,7 +80,10 @@ func set_enabled(value: bool) -> void:
 	if enabled == value:
 		return
 	enabled = value
-	if not is_instance_valid(code_edit) or _gutter_index < 0:
+	if not is_instance_valid(code_edit):
+		return
+	_sync_gutter_index()
+	if _gutter_index < 0:
 		return
 	code_edit.set_gutter_draw(_gutter_index, enabled)
 	code_edit.set_gutter_width(_gutter_index, int(_gutter_width if enabled else 0))
@@ -89,6 +94,14 @@ func set_enabled(value: bool) -> void:
 		baseline_error = ""
 		diff = {"hunks": [], "line_markers": {}, "deleted_markers": {}, "truncated": false}
 		_clear_hover()
+		code_edit.queue_redraw()
+
+
+func set_dark_theme(value: bool) -> void:
+	if _dark_theme == value:
+		return
+	_dark_theme = value
+	if is_instance_valid(code_edit):
 		code_edit.queue_redraw()
 
 
@@ -239,6 +252,10 @@ func dispose() -> void:
 			code_edit.gui_input.disconnect(_on_gui_input)
 		if code_edit.mouse_exited.is_connected(_clear_hover):
 			code_edit.mouse_exited.disconnect(_clear_hover)
+		if code_edit.gutter_added.is_connected(_on_gutter_layout_changed):
+			code_edit.gutter_added.disconnect(_on_gutter_layout_changed)
+		if code_edit.gutter_removed.is_connected(_on_gutter_layout_changed):
+			code_edit.gutter_removed.disconnect(_on_gutter_layout_changed)
 		var gutter := _find_gutter()
 		if gutter != -1:
 			code_edit.set_gutter_custom_draw(gutter, Callable())
@@ -257,6 +274,7 @@ func _create_controls() -> void:
 	_hover_button.name = "GitSourceControlRollbackButton"
 	_hover_button.flat = true
 	_hover_button.focus_mode = Control.FOCUS_NONE
+	_hover_button.z_index = 1
 	_hover_button.icon = EditorInterface.get_editor_theme().get_icon("Reload", "EditorIcons")
 	_hover_button.expand_icon = true
 	_hover_button.custom_minimum_size = Vector2(_gutter_width, _gutter_width)
@@ -307,6 +325,34 @@ func _draw_line(line: int, _gutter: int, rect: Rect2) -> void:
 		var y := rect.position.y + 2.0 * scale_factor
 		var triangle := PackedVector2Array([Vector2(x, y), Vector2(x + 8.0 * scale_factor, y), Vector2(x + 4.0 * scale_factor, y + 5.0 * scale_factor)])
 		RenderingServer.canvas_item_add_polygon(canvas, triangle, PackedColorArray([color]))
+	if _hover_line == line:
+		_draw_rollback_icon(canvas, rect, scale_factor)
+
+
+func _draw_rollback_icon(canvas: RID, rect: Rect2, scale_factor: float) -> void:
+	# Draw into the native gutter canvas as well as showing the hit-area Button.
+	# This keeps the arrow visible above CodeEdit's own text canvas in 4.8.
+	var color := code_edit.get_theme_color("font_color")
+	var icon_size := Vector2(12.0, 12.0) * scale_factor
+	var position := Vector2(rect.position.x + 3.0 * scale_factor, rect.position.y + (rect.size.y - icon_size.y) * 0.5)
+	if is_instance_valid(_hover_button) and _hover_button.icon != null:
+		RenderingServer.canvas_item_add_texture_rect(canvas, Rect2(position, icon_size), _hover_button.icon.get_rid(), false, color)
+		return
+	var center := position + icon_size * 0.5
+	var curve := PackedVector2Array([
+		center + Vector2(-4.0, 1.0) * scale_factor,
+		center + Vector2(-1.0, -3.0) * scale_factor,
+		center + Vector2(3.0, -2.0) * scale_factor,
+		center + Vector2(4.0, 2.0) * scale_factor,
+		center + Vector2(2.0, 4.0) * scale_factor,
+	])
+	RenderingServer.canvas_item_add_polyline(canvas, curve, PackedColorArray([color]), 1.5 * scale_factor, true)
+	var arrow := PackedVector2Array([
+		center + Vector2(-5.0, -1.0) * scale_factor,
+		center + Vector2(-4.0, 2.0) * scale_factor,
+		center + Vector2(-1.0, 1.0) * scale_factor,
+	])
+	RenderingServer.canvas_item_add_polyline(canvas, arrow, PackedColorArray([color]), 1.5 * scale_factor, true)
 
 
 func _on_text_changed() -> void:
@@ -343,6 +389,7 @@ func _show_hover(line: int) -> void:
 	_hover_button.tooltip_text = "Remove added lines (no Git baseline; Ctrl+Z to undo)" if baseline_is_new else "Rollback this change to " + ("HEAD" if repository.baseline == "head" else "Git index") + " (Ctrl+Z to undo)"
 	_hover_button.show()
 	_hover_button.move_to_front()
+	code_edit.queue_redraw()
 
 
 func _clear_hover() -> void:
@@ -376,7 +423,7 @@ func _on_hover_button_pressed() -> void:
 
 
 func _on_gutter_clicked(line: int, gutter: int) -> void:
-	if not enabled or gutter != _gutter_index:
+	if not enabled or gutter != _find_gutter():
 		return
 	var hunk_index := _hunk_at_line(line)
 	if hunk_index >= 0:
@@ -444,6 +491,28 @@ func _hunk_at_line(line: int) -> int:
 	if diff.get("deleted_markers", {}).has(line):
 		return int(diff["deleted_markers"][line])
 	return -1
+
+
+func _on_gutter_layout_changed(_gutter: int) -> void:
+	_sync_gutter_index.call_deferred()
+
+
+func _sync_gutter_index() -> void:
+	if _disposed or not is_instance_valid(code_edit):
+		return
+	var index := _find_gutter()
+	if index == -1 and enabled:
+		_gutter_index = _line_number_gutter()
+		code_edit.add_gutter(_gutter_index)
+		code_edit.set_gutter_name(_gutter_index, GUTTER_NAME)
+		code_edit.set_gutter_type(_gutter_index, TextEdit.GUTTER_TYPE_CUSTOM)
+		code_edit.set_gutter_clickable(_gutter_index, true)
+		code_edit.set_gutter_overwritable(_gutter_index, false)
+		code_edit.set_gutter_custom_draw(_gutter_index, _draw_line)
+		code_edit.set_gutter_width(_gutter_index, int(_gutter_width))
+		code_edit.set_gutter_draw(_gutter_index, true)
+	else:
+		_gutter_index = index
 
 
 func _find_gutter() -> int:

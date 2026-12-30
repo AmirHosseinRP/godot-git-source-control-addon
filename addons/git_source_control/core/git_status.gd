@@ -264,11 +264,14 @@ static func display_name(code: String) -> String:
 
 
 static func _nul_character() -> String:
-	# Godot 4.8 can print a spurious Unicode diagnostic when constructing a
-	# valid NUL. Cache the character rather than creating it for every record.
-	# The standalone test runner initializes this with diagnostics suppressed.
+	# Godot 4.8 prints a spurious Unicode diagnostic when constructing a valid
+	# NUL. Suppress that engine diagnostic, not real script/runtime errors, and
+	# cache the character so parsing remains warning-free in the editor too.
 	if _nul_cache.is_empty():
+		var messages_enabled: bool = Engine.print_error_messages
+		Engine.print_error_messages = false
 		_nul_cache = String.chr(0)
+		Engine.print_error_messages = messages_enabled
 	return _nul_cache
 
 

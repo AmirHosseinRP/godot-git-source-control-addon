@@ -10,11 +10,8 @@ var _nul: String = ""
 func _initialize() -> void:
 	# String.chr(0) is valid in Godot Strings, but Godot 4.8 may emit a
 	# spurious Unicode diagnostic while constructing it. Suppress that noise
-	# only during this one-time initialization of the parser's cached NUL.
-	var error_messages_enabled: bool = Engine.print_error_messages
-	Engine.print_error_messages = false
+	# The parser itself must suppress Godot 4.8's NUL-construction diagnostic.
 	_nul = GitStatus._nul_character()
-	Engine.print_error_messages = error_messages_enabled
 	call_deferred("_run")
 
 

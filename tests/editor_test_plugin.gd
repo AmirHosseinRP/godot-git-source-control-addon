@@ -2,9 +2,10 @@
 extends EditorPlugin
 ## Real-editor integration tests, installed only in the runner's temporary project.
 ## This plugin deliberately exercises the add-on's existing private fields and
-## native controls. No screenshots or visibility/paint assumptions are needed.
-## CodeEdit buffers are changed through selection + insert_text_at_caret, so
-## the actual editor undo stack, rather than a replacement string, is tested.
+## native controls. Assertions cover native control state, visibility, and real
+## draw callbacks without screenshots or pixel-paint assumptions. CodeEdit
+## buffers are changed through selection + insert_text_at_caret, so the actual
+## editor undo stack, rather than a replacement string, is tested.
 
 const ADDON_CONFIG: String = "res://addons/git_source_control/plugin.cfg"
 const MAIN_PLUGIN_DIRECTORY: String = "git_source_control"
@@ -32,6 +33,8 @@ const UNTRACKED_LIVE: String = "extends RefCounted\n# NEW LIVE\nfunc new_value()
 const RESTORED_TEXT: String = "extends RefCounted\n# RESTORED\nfunc value() -> String:\n\treturn \"restored\""
 const RESTORED_WORKING: String = "extends RefCounted\n# RESTORED\nfunc value() -> String:\n\treturn \"temporarily changed\""
 const SHADER_TEXT: String = "shader_type canvas_item;\n\nvoid fragment() {\n\tCOLOR = vec4(0.2, 0.5, 0.9, 1.0);\n}"
+const SHADER_LIVE_LINE: String = "\tCOLOR = vec4(0.2, 0.5, 0.8, 1.0);"
+const SHADER_LIVE_TEXT: String = "shader_type canvas_item;\n\nvoid fragment() {\n\tCOLOR = vec4(0.2, 0.5, 0.8, 1.0);\n}"
 
 var _result_path: String = ""
 var _assertions: int = 0
@@ -114,6 +117,8 @@ func _run() -> void:
 	if not _fatal:
 		await _test_clean_gutters_and_callback()
 	if not _fatal:
+		await _test_hover_and_rollback_popup()
+	if not _fatal:
 		await _test_live_diff_and_hunk_rollback()
 	if not _fatal:
 		await _test_deleted_line_rollback()
@@ -121,6 +126,8 @@ func _run() -> void:
 		await _test_untracked_empty_baseline()
 	if not _fatal:
 		_test_shader_resource()
+	if not _fatal:
+		await _test_shader_editor_session_and_rollback()
 	if not _fatal:
 		await _test_panel_and_settings()
 	if not _fatal:
@@ -234,9 +241,9 @@ func _test_filesystem_badges() -> void:
 	, 5000, "filesystem badges attach native FileSystemList and list overlay")
 	_expect(_badges.get("_tree") is Tree, "filesystem_badges automatically attaches the real primary native dock Tree in Godot 4.8")
 	if not (_badges.get("_tree") is Tree):
-		# Do not stop all other editor coverage after identifying a real add-on
-		# attachment bug. Select the actual visible dock tree, expose the failure
-		# above, and use this explicitly test-only private-field workaround below.
+		# Automatic native attachment is expected and asserted above. If a future
+		# regression removes it, keep independent editor coverage available with
+		# this test-only fallback; it never replaces or suppresses that failure.
 		var fallback_tree: Tree = _find_primary_native_tree()
 		if not list_attached or not _expect(fallback_tree != null, "native FileSystemDock exposes its primary visible Tree for the test-only fallback"):
 			printerr("EDITOR_TEST INFO: native attachment state: tree=%s list=%s overlay=%s; dock controls=%s" % [
@@ -392,7 +399,7 @@ func _test_clean_gutters_and_callback() -> void:
 		for property in current.get_property_list():
 			if str(property.get("name", "")) == "edited_resource":
 				has_edited_resource = true
-		_expect(not has_edited_resource, "Godot ScriptEditorBase has no edited_resource property; ordered open_scripts mapping is required")
+		_expect(not has_edited_resource, "Godot ScriptEditorBase has no edited_resource property, so GDScript discovery still uses the ordered open_scripts mapping")
 	await _test_installed_custom_draw_callback()
 	var clean_gutter_count: int = editor.get_gutter_count()
 	await _wait_msec(450)
@@ -439,6 +446,89 @@ func _test_installed_custom_draw_callback() -> void:
 	_expect(not sessions.has(probe_id), "normal manager scan disposes a non-open CodeEdit fixture without retaining a session")
 	probe.queue_free()
 	await _wait_frames(2)
+
+
+func _test_hover_and_rollback_popup() -> void:
+	_begin_phase("visible GDScript hover arrow and real rollback PopupMenu")
+	var context: Dictionary = await _open_script(CHANGED_PATH)
+	if context.is_empty():
+		_fatal = true
+		return
+	var editor: CodeEdit = context["editor"]
+	var session: RefCounted = context["session"]
+	_expect_baseline(session, CHANGED_BASELINE, CHANGED_WORKING, CHANGED_PATH)
+	_expect_diff(session.get("diff"), {
+		3: {"kind": "modified", "hunk": 0},
+		9: {"kind": "modified", "hunk": 1},
+	}, {}, PackedStringArray(["modified", "modified"]), "controlled modified GDScript has both hoverable hunks")
+	EditorInterface.set_main_screen_editor("Script")
+	await _wait_frames(2)
+	_expect(_script_editor.is_visible_in_tree(), "Script main screen is visible before the hover regression")
+	_expect_git_gutter(context, "hover regression modified editor")
+	if not _expect_equal(editor.text, CHANGED_WORKING, "hover regression starts with the exact controlled modified buffer"):
+		return
+
+	var hovered_line: int = 3
+	var gutter: int = int(session.get("_gutter_index"))
+	var line_rect: Rect2 = Rect2(
+		Vector2(0.0, 0.0),
+		Vector2(maxf(14.0, float(editor.get_gutter_width(gutter))), float(editor.get_line_height()))
+	)
+	# Populate the real session's visible-line map exactly as a native gutter
+	# draw does before showing hover; no mouse-event or mock-control shortcut.
+	session.call("_draw_line", hovered_line, gutter, line_rect)
+	var hunk_index: int = int(session.call("_hunk_at_line", hovered_line))
+	if not _expect(hunk_index >= 0, "controlled hover line has a real Git hunk"):
+		return
+	var text_before: String = editor.text
+	session.call("_show_hover", hovered_line)
+	var hover_line: int = int(session.get("_hover_line"))
+	_expect_equal(hover_line, hovered_line, "_show_hover sets the requested controlled line")
+	_expect(hover_line >= 0 and hover_line < editor.get_line_count(), "_show_hover leaves a valid hovered line inside the real CodeEdit")
+	var hover_button: Button = session.get("_hover_button") as Button
+	if not _expect(is_instance_valid(hover_button), "hover session owns a real native Button"):
+		return
+	_expect(hover_button.is_inside_tree() and hover_button.visible, "_show_hover shows the rollback Button flag inside the real editor tree")
+	_expect(hover_button.is_visible_in_tree(), "_show_hover makes the rollback Button visible in the real ScriptEditor tree")
+	_expect_equal(hover_button.z_index, 1, "rollback hover Button remains above the CodeEdit canvas with z_index=1")
+	_expect_equal(hover_button.get_parent(), editor, "rollback hover Button is attached to the actual GDScript CodeEdit")
+	_expect(hover_button.size.x > 0.0 and hover_button.size.y > 0.0, "shown hover Button has a real nonzero gutter hit area")
+	var icon: Texture2D = hover_button.icon
+	_expect(icon != null and icon.get_rid().is_valid(), "hover rollback arrow has a valid native texture RID")
+
+	# Exercise both the hover branch of the native gutter callback and the icon
+	# drawing helper itself. RenderingServer errors are failures of the runner.
+	session.call("_draw_line", hovered_line, gutter, line_rect)
+	var draw_icon: Callable = Callable(session, "_draw_rollback_icon")
+	_expect(draw_icon.is_valid(), "real hover rollback icon draw callback is valid")
+	if draw_icon.is_valid():
+		draw_icon.call(editor.get_canvas_item(), line_rect, EditorInterface.get_editor_scale())
+
+	var menu: PopupMenu = session.get("_menu") as PopupMenu
+	if not _expect(is_instance_valid(menu) and menu.is_inside_tree(), "rollback session owns a real PopupMenu inside the editor tree"):
+		return
+	_expect_equal(menu.get_class(), "PopupMenu", "rollback menu is the native PopupMenu class")
+	_expect_equal(menu.get_parent(), editor, "rollback PopupMenu is attached to the actual GDScript CodeEdit")
+	menu.hide()
+	session.call("_on_gutter_clicked", hovered_line, gutter)
+	var opened: bool = await _wait_until(func() -> bool: return menu.visible, 2000, "gutter click opens the real rollback PopupMenu")
+	_expect(opened, "_on_gutter_clicked makes the rollback PopupMenu visible")
+	if opened:
+		_expect_equal(menu.get_item_count(), 1, "rollback PopupMenu has its real single action")
+		if menu.get_item_count() == 1:
+			_expect(menu.get_item_text(0).contains("Rollback this change to Git index"), "rollback PopupMenu describes the real Git-index action; actual=" + menu.get_item_text(0))
+		_expect_equal(int(session.get("_selected_hunk")), hunk_index, "open rollback PopupMenu selected the clicked Git hunk")
+	_expect_equal(editor.text, text_before, "opening the real rollback PopupMenu does not change the GDScript buffer")
+	await _wait_frames(2)
+	_expect_equal(editor.text, text_before, "visible rollback PopupMenu still leaves the controlled buffer byte-for-byte unchanged")
+	menu.hide()
+	await _wait_frames(1)
+	session.call("_clear_hover")
+	_expect(not menu.visible, "rollback PopupMenu is hidden after the regression check")
+	_expect(not hover_button.visible, "rollback hover Button is hidden again after the regression check")
+	_expect_equal(int(session.get("_hover_line")), -1, "clearing the completed hover restores the no-hover state")
+	_expect_equal(editor.text, text_before, "hiding the PopupMenu and hover Button does not change editor.text")
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "hover and rollback-menu checks never write the controlled GDScript on disk")
 
 
 func _test_live_diff_and_hunk_rollback() -> void:
@@ -594,7 +684,129 @@ func _test_shader_resource() -> void:
 	if shader != null:
 		_expect_equal(shader.resource_path, SHADER_PATH, "controlled shader has the exact res:// path")
 		_expect_equal(shader.get("code"), SHADER_TEXT, "controlled clean shader imports with exact source code")
-	print("EDITOR_TEST INFO: controlled GDScripts and optional clean .gdshader imported")
+	print("EDITOR_TEST INFO: controlled GDScripts and required clean .gdshader imported; native shader editor coverage follows")
+
+
+func _test_shader_editor_session_and_rollback() -> void:
+	_begin_phase("real ShaderTextEditor fallback discovery and undoable rollback")
+	var shader: Shader = load(SHADER_PATH) as Shader
+	if not _expect(shader != null and shader.resource_path == SHADER_PATH, "controlled shader is loaded for real native editing"):
+		_fatal = true
+		return
+	_expect_equal(shader.get("code"), SHADER_TEXT, "shader resource starts with the exact controlled source")
+	var gdscript_context: Dictionary = await _open_script(CHANGED_PATH)
+	if gdscript_context.is_empty():
+		_fatal = true
+		return
+	var gdscript_editor: CodeEdit = gdscript_context["editor"]
+	var gdscript_text_before: String = gdscript_editor.text
+	_expect_gdscript_open_scripts_mapping(CHANGED_PATH, gdscript_editor, "before opening the shader editor")
+
+	EditorInterface.set_main_screen_editor("Script")
+	await _wait_frames(2)
+	_expect(_script_editor.is_visible_in_tree(), "Script main screen exposes the real ScriptEditor for shader editing")
+	# In Godot 4.8 EditorInterface.edit_resource() targets InspectorDock rather
+	# than opening a ShaderTextEditor. Activate the real native dock item so
+	# its item_activated signal runs the same load_resource path as double-click.
+	if not await _activate_controlled_file(SHADER_PATH):
+		_fatal = true
+		return
+	EditorInterface.set_main_screen_editor("Script")
+	var editor_ready: bool = await _wait_until(func() -> bool: return _find_visible_shader_text_editor() != null, 5000, "native Shader Editor dock opens demo.gdshader with a visible CodeEdit")
+	if not editor_ready:
+		_fatal = true
+		return
+	var shader_text_editor: ScriptEditorBase = _find_visible_shader_text_editor()
+	if not _expect(shader_text_editor != null, "controlled shader has a real native ShaderTextEditor"):
+		_fatal = true
+		return
+	var base: Control = shader_text_editor.get_base_editor()
+	if not _expect(base is CodeEdit, "ShaderTextEditor exposes its real native CodeEdit"):
+		_fatal = true
+		return
+	var shader_editor: CodeEdit = base as CodeEdit
+	if not _expect_equal(shader_editor.text, SHADER_TEXT, "native shader CodeEdit initially contains the exact controlled shader"):
+		_fatal = true
+		return
+	var fallback_path: String = str(_gutter_manager.call("_path_from_editor_name", shader_text_editor, shader_editor))
+	if not _expect_equal(fallback_path, SHADER_PATH, "GutterManager fallback basename discovery resolves the actual demo.gdshader editor"):
+		_fatal = true
+		return
+	shader_editor.grab_focus()
+	await _wait_frames(1)
+	var session_ready: bool = await _wait_until(func() -> bool:
+		var sessions: Dictionary = _gutter_manager.get("_sessions") as Dictionary
+		var current_session: RefCounted = sessions.get(shader_editor.get_instance_id()) as RefCounted
+		return current_session != null and current_session.get("path") == SHADER_PATH and current_session.get("baseline_loaded") == true and current_session.get("_dirty") == false
+	, 5000, "GutterManager fallback discovery attaches the shader CodeEdit and loads its real Git baseline")
+	if not session_ready:
+		_fatal = true
+		return
+	var sessions: Dictionary = _gutter_manager.get("_sessions") as Dictionary
+	var session: RefCounted = sessions.get(shader_editor.get_instance_id()) as RefCounted
+	_expect_baseline(session, SHADER_TEXT, SHADER_TEXT, SHADER_PATH)
+	_expect_equal(session.get("baseline_is_new"), false, "committed shader has a real existing Git baseline")
+	_expect_diff(session.get("diff"), {}, {}, PackedStringArray(), "clean native shader session starts with an empty Git diff")
+	var shader_context: Dictionary = {"editor": shader_editor, "session": session}
+	_expect_git_gutter(shader_context, "native shader editor")
+	_expect_equal(_gutter_manager.call("_current_code_edit"), shader_editor, "GutterManager recognizes the actual current shader CodeEdit")
+
+	# Opening a non-Script resource must not invalidate the existing ordered
+	# open_scripts association for an already-open GDScript tab.
+	_expect_gdscript_open_scripts_mapping(CHANGED_PATH, gdscript_editor, "while the native shader editor is current")
+	_expect_equal(gdscript_editor.text, gdscript_text_before, "opening the shader editor does not modify the open GDScript buffer")
+
+	if not _replace_buffer_line(shader_editor, 3, SHADER_LIVE_LINE):
+		return
+	_expect_equal(shader_editor.text, SHADER_LIVE_TEXT, "selection-based shader edit produces the exact harmless valid live buffer")
+	_expect(shader_editor.has_undo(), "shader selection insertion uses the actual native undo stack")
+	_expect_equal(_read_disk(SHADER_PATH), SHADER_TEXT, "live shader editing never writes demo.gdshader on disk")
+	var live_ready: bool = await _wait_until(func() -> bool:
+		var live_diff: Dictionary = session.get("diff") as Dictionary
+		return session.get("_dirty") == false and live_diff.get("line_markers") == {
+			3: {"kind": "modified", "hunk": 0},
+		}
+	, 2000, "native shader live edit debounces into the exact modified line marker")
+	_expect(live_ready, "shader live diff updates through real editor process frames")
+	_expect_diff(session.get("diff"), {
+		3: {"kind": "modified", "hunk": 0},
+	}, {}, PackedStringArray(["modified"]), "shader live buffer has the exact modified line marker")
+
+	var rollback: Dictionary = session.call("revert_hunk_at_line", 3)
+	if not _expect_equal(rollback.get("ok"), true, "native shader hunk rollback succeeds; error=" + str(rollback.get("error", ""))):
+		return
+	_expect_equal(rollback.get("error"), "", "successful shader rollback has no error")
+	_expect(str(rollback.get("message", "")).contains("Ctrl+Z"), "shader rollback explains native undo")
+	_expect_equal(shader_editor.text, SHADER_TEXT, "shader rollback restores the exact real Git baseline text")
+	_expect_diff(session.get("diff"), {}, {}, PackedStringArray(), "rolled-back shader has no remaining line markers")
+	_expect(shader_editor.has_undo(), "shader rollback is a native undoable CodeEdit operation")
+	shader_editor.undo()
+	_expect_equal(shader_editor.text, SHADER_LIVE_TEXT, "CodeEdit.undo restores the exact live shader buffer before rollback")
+	_expect(shader_editor.has_redo(), "native shader undo exposes the rollback redo operation")
+	await _wait_msec(200)
+	_expect_diff(session.get("diff"), {
+		3: {"kind": "modified", "hunk": 0},
+	}, {}, PackedStringArray(["modified"]), "undoing shader rollback restores the modified line marker")
+
+	# Undo the original harmless insertion too, leaving the shader clean without
+	# saving or touching its controlled disk bytes.
+	shader_editor.undo()
+	_expect_equal(shader_editor.text, SHADER_TEXT, "second native undo removes the original harmless shader edit")
+	await _wait_msec(200)
+	_expect_diff(session.get("diff"), {}, {}, PackedStringArray(), "fully undone shader buffer returns to its clean baseline")
+	_expect_equal(_read_disk(SHADER_PATH), SHADER_TEXT, "shader rollback and undo never modify the controlled disk file")
+
+	var returned_context: Dictionary = await _open_script(CHANGED_PATH)
+	if returned_context.is_empty():
+		_fatal = true
+		return
+	var returned_editor: CodeEdit = returned_context["editor"]
+	_expect_equal(returned_editor, gdscript_editor, "returning from shader editing recovers the same native GDScript CodeEdit")
+	_expect_gdscript_open_scripts_mapping(CHANGED_PATH, returned_editor, "after returning from the shader editor")
+	_expect_equal(_gutter_manager.call("_current_code_edit"), returned_editor, "GutterManager current CodeEdit returns to the controlled GDScript")
+	var current_script: Script = _script_editor.get_current_script()
+	_expect(current_script != null and current_script.resource_path == CHANGED_PATH, "ScriptEditor current GDScript returns to changed.gd after shader regression")
+	print("EDITOR_TEST INFO: native shader fallback baseline, live diff, rollback/undo, and GDScript mapping checked")
 
 
 func _test_panel_and_settings() -> void:
@@ -792,6 +1004,27 @@ func _open_script(path: String) -> Dictionary:
 	return {"editor": editor, "session": session}
 
 
+func _expect_gdscript_open_scripts_mapping(path: String, expected_editor: CodeEdit, label: String) -> void:
+	var editors: Array = _script_editor.get_open_script_editors()
+	var scripts: Array = _script_editor.get_open_scripts()
+	var script_index: int = -1
+	for index in range(scripts.size()):
+		var resource: Resource = scripts[index] as Resource
+		if resource != null and resource.resource_path.replace("\\", "/").simplify_path() == path:
+			script_index = index
+			break
+	if not _expect(script_index >= 0 and script_index < editors.size(), label + ": ordered open_scripts contains the exact GDScript with a corresponding editor"):
+		return
+	var base_editor: ScriptEditorBase = editors[script_index] as ScriptEditorBase
+	if not _expect(base_editor != null, label + ": corresponding open-script editor is a real ScriptEditorBase"):
+		return
+	_expect_equal(base_editor.get_base_editor(), expected_editor, label + ": ordered GDScript entry maps to the actual expected CodeEdit")
+	_expect_equal(_editor_for_path(path), expected_editor, label + ": path-based GDScript lookup remains intact")
+	var sessions: Dictionary = _gutter_manager.get("_sessions") as Dictionary
+	var session: RefCounted = sessions.get(expected_editor.get_instance_id()) as RefCounted
+	_expect(session != null and session.get("path") == path, label + ": mapped GDScript keeps its exact gutter-session path")
+
+
 func _editor_for_path(path: String) -> CodeEdit:
 	if not is_instance_valid(_script_editor):
 		return null
@@ -844,9 +1077,9 @@ func _invoke_draw_callback_safely(editor: CodeEdit, session: RefCounted, gutter:
 	var missing_engine_api: bool = not editor.has_method("get_text_canvas_item") and source.contains("get_text_canvas_item")
 	_expect(not missing_engine_api, label + ": _draw_line uses a canvas API present in Godot 4.8; CodeEdit lacks get_text_canvas_item, while Control.get_canvas_item is available")
 	if missing_engine_api:
-		# This explicit assertion captures the add-on bug without deliberately
-		# producing an engine SCRIPT ERROR/backtrace. After a narrow add-on fix,
-		# the real callback is invoked and any new runtime error fails the runner.
+		# If a future regression reintroduces get_text_canvas_item, record that
+		# exact API defect without deliberately producing a SCRIPT ERROR. The
+		# current callback uses Control.get_canvas_item and is really invoked below.
 		return
 	callback.call(0, gutter, Rect2(0, 0, 14, 18))
 
@@ -983,6 +1216,30 @@ func _find_list_item(path: String) -> int:
 	return -1
 
 
+func _activate_controlled_file(path: String) -> bool:
+	if not _expect(is_instance_valid(_dock) and is_instance_valid(_tree), "native dock and file tree are available for controlled file activation"):
+		return false
+	_dock.navigate_to_path(path)
+	await _wait_frames(2)
+	var ready: bool = await _wait_until(func() -> bool:
+		return _find_tree_item(path) != null or _find_list_item(path) >= 0
+	, 3000, "native file system dock locates controlled file " + path)
+	if not ready:
+		return false
+	var item: TreeItem = _find_tree_item(path)
+	if item != null:
+		_tree.deselect_all()
+		item.select(0)
+		_tree.emit_signal("item_activated")
+	else:
+		var index: int = _find_list_item(path)
+		if not _expect(index >= 0, "native file list contains controlled file " + path):
+			return false
+		_list.select(index)
+		_list.emit_signal("item_activated", index)
+	return true
+
+
 func _same_metadata_path(left: String, right: String) -> bool:
 	var normalized_left: String = left.replace("\\", "/").simplify_path()
 	var normalized_right: String = right.replace("\\", "/").simplify_path()
@@ -1035,6 +1292,20 @@ func _find_primary_native_tree() -> Tree:
 	for node in _dock.find_children("*", "Tree", true, false):
 		if node.get_class() == "Tree" and node.is_visible_in_tree():
 			return node as Tree
+	return null
+
+
+func _find_visible_shader_text_editor() -> ScriptEditorBase:
+	var base_control: Control = EditorInterface.get_base_control()
+	if not is_instance_valid(base_control):
+		return null
+	for node in base_control.find_children("*", "ShaderTextEditor", true, false):
+		var editor: ScriptEditorBase = node as ScriptEditorBase
+		if editor == null:
+			continue
+		var base: Control = editor.get_base_editor()
+		if base is CodeEdit and base.is_visible_in_tree():
+			return editor
 	return null
 
 

@@ -1,6 +1,6 @@
 @tool
 extends Node
-## Tracks every open CodeEdit, including multiple script-editor tabs.
+## Tracks every open CodeEdit, including script-editor tabs and native shader editors.
 
 signal status_changed(message: String)
 signal notice(message: String, is_error: bool)
@@ -13,11 +13,13 @@ var _script_editor: ScriptEditor
 var _sessions: Dictionary = {}
 var _known_paths: Dictionary = {}
 var _scan_timer := 0.0
+var _dark_theme := true
 var _disposed := false
 
 
 func setup(repository_ref: RefCounted) -> void:
 	repository = repository_ref
+	_dark_theme = EditorInterface.get_editor_theme().get_color("font_color", "Editor").get_luminance() > 0.5
 	_script_editor = EditorInterface.get_script_editor()
 	repository.refreshed.connect(_on_repository_refreshed)
 	repository.baseline_ready.connect(_on_baseline_ready)
@@ -105,6 +107,23 @@ func _scan_editors() -> void:
 			if not resource_path.is_empty():
 				_attach(base, resource_path)
 				active_ids[base.get_instance_id()] = true
+	# Godot 4.8's Shader Editor is a separate EditorDock. Its ShaderTextEditor
+	# derives from ScriptEditorBase but is absent from get_open_script_editors(),
+	# so discover it independently while keeping the GDScript mapping above intact.
+	for value in _shader_editors():
+		var shader_editor: ScriptEditorBase = value as ScriptEditorBase
+		var shader_base: Control = shader_editor.get_base_editor()
+		if not shader_base is CodeEdit:
+			continue
+		var shader_path: String = _editor_resource_path(shader_editor)
+		if not shader_path.is_empty():
+			_attach(shader_base, shader_path)
+			active_ids[shader_base.get_instance_id()] = true
+	var dark_theme := EditorInterface.get_editor_theme().get_color("font_color", "Editor").get_luminance() > 0.5
+	if dark_theme != _dark_theme:
+		_dark_theme = dark_theme
+		for session in _sessions.values():
+			session.set_dark_theme(dark_theme)
 	var to_remove: Array = []
 	for key in _sessions:
 		var session = _sessions[key]
@@ -200,7 +219,29 @@ func _collect_path_candidates(directory: EditorFileSystemDirectory, editor_name:
 		_collect_path_candidates(directory.get_subdir(index), editor_name, result)
 
 
+func _shader_editors() -> Array:
+	var result: Array = []
+	var search_root: Node = EditorInterface.get_dock_by_name("Shader Editor")
+	if not is_instance_valid(search_root):
+		search_root = EditorInterface.get_base_control()
+	if not is_instance_valid(search_root):
+		return result
+	for node in search_root.find_children("*", "ShaderTextEditor", true, false):
+		if node is ScriptEditorBase:
+			result.append(node)
+	return result
+
+
 func _current_code_edit() -> CodeEdit:
+	# The native Shader Editor dock and the Script main screen can be visible
+	# together. Honor the focused visible CodeEdit, including shader sessions.
+	var base_control: Control = EditorInterface.get_base_control()
+	if is_instance_valid(base_control):
+		var viewport: Viewport = base_control.get_viewport()
+		var focused: Control = viewport.gui_get_focus_owner()
+		if focused is CodeEdit and focused.is_visible_in_tree() \
+				and (_sessions.has(focused.get_instance_id()) or _known_paths.has(focused.get_instance_id())):
+			return focused as CodeEdit
 	if not is_instance_valid(_script_editor):
 		return null
 	var editor := _script_editor.get_current_editor()

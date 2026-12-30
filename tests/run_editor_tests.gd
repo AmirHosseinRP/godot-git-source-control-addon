@@ -437,7 +437,9 @@ func _record_no_engine_errors(output: String, phase: String) -> void:
 		if not _known_benign_engine_error(line):
 			matches.append(line)
 		start = line_end + 1
-	_record(matches.is_empty(), phase + " stdout/stderr contains no SCRIPT ERROR or ERROR diagnostics" + ("\n" + "\n".join(matches) if not matches.is_empty() else ""))
+	if output.contains("Unicode parsing error"):
+		matches.append("Unicode parsing error (unexpected NUL diagnostic)")
+	_record(matches.is_empty(), phase + " stdout/stderr contains no SCRIPT ERROR, ERROR, or Unicode diagnostics" + ("\n" + "\n".join(matches) if not matches.is_empty() else ""))
 
 
 func _known_benign_engine_error(_line: String) -> bool:
