@@ -281,7 +281,6 @@ func _create_controls() -> void:
 	_hover_button.add_theme_constant_override("icon_max_width", 12)
 	_hover_button.tooltip_text = "Rollback this Git change (Ctrl+Z to undo)"
 	_hover_button.pressed.connect(_on_hover_button_pressed)
-	_hover_button.mouse_entered.connect(_on_hover_button_entered)
 	_hover_button.mouse_exited.connect(_on_hover_button_exited)
 	_hover_button.hide()
 	code_edit.add_child(_hover_button)
@@ -398,10 +397,6 @@ func _clear_hover() -> void:
 		_hover_button.hide()
 	if is_instance_valid(code_edit):
 		code_edit.queue_redraw()
-
-
-func _on_hover_button_entered() -> void:
-	pass
 
 
 func _on_hover_button_exited() -> void:
