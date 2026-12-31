@@ -59,4 +59,4 @@ Disabling the plugin restores native gutter space, FileSystem item decorations, 
 ## Known engine details
 
 - Gutter indicators use Godot's native custom drawing. Clicking a stripe opens the change window; rollback is available in that window and through the editor's Tools commands, with no rollback buttons drawn in the gutter.
-- The change window is a real popup window. It measures its font metrics and content, including the popup stylebox, and grows to fit without fixed small-window caps. It is limited by the visible script area and 80% of the usable screen, and scrolls only when the diff exceeds those limits.
+- The change window is a real popup window. It measures its content with the real font metrics and grows to fit all of it, capped at 80% of the usable screen and by the editor window; scrollbars appear only when the diff exceeds those limits.

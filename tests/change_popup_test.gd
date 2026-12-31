@@ -16,6 +16,7 @@ func _run() -> void:
 	_test_changes_status_colors()
 	await _test_changed_word_rendering()
 	await _test_code_brackets_are_literal()
+	await _test_added_and_deleted_hunks_render_content()
 	await _test_content_fit_and_scroll_limits()
 	await _test_multiline_alignment()
 	await _test_large_diff_is_bounded()
@@ -47,13 +48,18 @@ func _expect_equal(actual: Variant, expected: Variant, label: String) -> bool:
 func _test_size_limits_and_position() -> void:
 	_expect_equal(
 		ChangePopup.calculate_size_limit(Vector2i(1200, 900), Vector2i(1920, 1080)),
-		Vector2i(1200, 864),
-		"popup limit is the smaller of the script area and 80% of the screen"
+		Vector2i(1536, 864),
+		"popup limit is 80% of the screen even when the script area is smaller"
 	)
 	_expect_equal(
 		ChangePopup.calculate_size_limit(Vector2i(800, 500), Vector2i(1920, 1080)),
-		Vector2i(800, 500),
-		"script area constrains each axis independently"
+		Vector2i(1536, 864),
+		"the script area no longer caps the popup below the screen limit"
+	)
+	_expect_equal(
+		ChangePopup.calculate_size_limit(Vector2i(700, 0), Vector2i(1920, 0)),
+		Vector2i(1536, 0),
+		"screen-known axes use the screen ratio independently of the script area"
 	)
 	_expect_equal(
 		ChangePopup.calculate_size_limit(Vector2i(700, 400), Vector2i.ZERO),
@@ -202,6 +208,7 @@ func _test_content_fit_and_scroll_limits() -> void:
 	var limit: Vector2i = popup.call("get_size_limit")
 	var scroll: ScrollContainer = popup.call("get_diff_scroll_container") as ScrollContainer
 	_expect(popup.size.x > 0 and popup.size.y > 0, "change window opens with a real content-fitted size")
+	_expect(not scroll.get_v_scroll_bar().visible, "content that fits the available space does not scroll vertically; size=" + str(popup.size))
 	if limit.x > 760:
 		_expect(popup.size.x > 640, "long line grows beyond the old fixed 640px width when the script and screen have room; actual=" + str(popup.size) + " limit=" + str(limit))
 		_expect(not scroll.get_h_scroll_bar().visible, "content that fits the available space does not scroll horizontally")
@@ -246,6 +253,84 @@ func _test_content_fit_and_scroll_limits() -> void:
 	_expect(popup.size.x <= 150 and popup.size.y <= 90, "tiny script area uses compact layout and never forces an oversized window; actual=" + str(popup.size))
 	var compact_rollback: Button = popup.call("get_rollback_button") as Button
 	_expect(is_instance_valid(compact_rollback) and compact_rollback.is_visible_in_tree(), "compact popup retains a visible rollback button")
+	popup.hide()
+	popup.queue_free()
+	await _wait_frames(2)
+
+
+func _test_added_and_deleted_hunks_render_content() -> void:
+	# Pure added and deleted hunks once rendered as empty tinted rows: their
+	# whole-line highlight spans were untyped arrays, which aborted row
+	# rendering inside InlineDiff.segments() before the label text was set.
+	var popup: PopupPanel = await _new_popup()
+	var added_hunk := {
+		"kind": "added",
+		"old_start": 0,
+		"old_count": 0,
+		"new_start": 2,
+		"new_count": 2,
+		"old_lines": PackedStringArray(),
+		"new_lines": PackedStringArray(["\tprint(\"brand new\")\n", "\tvar tags = [a]\n"]),
+	}
+	popup.call("show_hunk", added_hunk, false, "Git index", Vector2i(20, 20), Vector2i(1200, 700))
+	await _wait_frames(3)
+	var entries: Array = popup.call("get_line_entries")
+	if _expect_equal(entries.size(), 2, "pure added hunk renders one row per added line"):
+		for index in range(entries.size()):
+			var entry: Dictionary = entries[index]
+			_expect_equal(str(entry.get("kind", "")), "added", "added row %d keeps its kind" % index)
+			_expect((entry.get("rendered_text", "") as String).begins_with("+ "), "added row %d keeps its + prefix" % index)
+			_expect(not (entry.get("changed_spans", []) as Array).is_empty(), "added row %d exposes whole-line changed spans" % index)
+		_expect_equal(str(entries[0].get("text", "")), "\tprint(\"brand new\")", "first added row keeps its exact code")
+		_expect_equal(str(entries[1].get("text", "")), "\tvar tags = [a]", "second added row keeps its exact bracketed code")
+		var lines_box: VBoxContainer = popup.get("_lines_box") as VBoxContainer
+		if _expect(lines_box.get_child_count() == 2, "pure added hunk renders both real rows"):
+			var first_label: RichTextLabel = (lines_box.get_child(0) as PanelContainer).get_child(0) as RichTextLabel
+			var second_label: RichTextLabel = (lines_box.get_child(1) as PanelContainer).get_child(0) as RichTextLabel
+			if _expect(is_instance_valid(first_label) and is_instance_valid(second_label), "added rows use RichTextLabel"):
+				_expect_equal(first_label.get_parsed_text(), "+ \tprint(\"brand new\")", "added row shows its code instead of an empty green line")
+				_expect_equal(second_label.get_parsed_text(), "+ \tvar tags = [a]", "bracketed added code renders literally instead of an empty green line")
+			var added_style: StyleBoxFlat = (lines_box.get_child(0) as PanelContainer).get_theme_stylebox("panel") as StyleBoxFlat
+			if _expect(is_instance_valid(added_style), "added row keeps its real background stylebox"):
+				_expect_equal(added_style.bg_color, GitColors.diff_colors_for("added", true)["line_background"], "added row uses the light green line background")
+
+	var deleted_hunk := {
+		"kind": "deleted",
+		"old_start": 1,
+		"old_count": 1,
+		"new_start": 1,
+		"new_count": 0,
+		"old_lines": PackedStringArray(["\treturn \"gone line\"\n"]),
+		"new_lines": PackedStringArray(),
+	}
+	popup.call("show_hunk", deleted_hunk, false, "Git index", Vector2i(20, 20), Vector2i(1200, 700))
+	await _wait_frames(3)
+	entries = popup.call("get_line_entries")
+	if _expect_equal(entries.size(), 1, "pure deleted hunk renders its removed line"):
+		_expect_equal(str(entries[0].get("text", "")), "\treturn \"gone line\"", "deleted row keeps its exact code")
+		_expect((entries[0].get("rendered_text", "") as String).begins_with("- "), "deleted row keeps its - prefix")
+		var lines_box: VBoxContainer = popup.get("_lines_box") as VBoxContainer
+		if _expect(lines_box.get_child_count() == 1, "deleted hunk renders its real row"):
+			var removed_label: RichTextLabel = (lines_box.get_child(0) as PanelContainer).get_child(0) as RichTextLabel
+			if _expect(is_instance_valid(removed_label), "deleted row uses RichTextLabel"):
+				_expect_equal(removed_label.get_parsed_text(), "- \treturn \"gone line\"", "deleted row shows its code instead of an empty red line")
+
+	var blank_hunk := {
+		"kind": "added",
+		"old_start": 0,
+		"old_count": 0,
+		"new_start": 1,
+		"new_count": 1,
+		"old_lines": PackedStringArray(),
+		"new_lines": PackedStringArray(["\n"]),
+	}
+	popup.call("show_hunk", blank_hunk, false, "Git index", Vector2i(20, 20), Vector2i(1200, 700))
+	await _wait_frames(3)
+	var lines_box: VBoxContainer = popup.get("_lines_box") as VBoxContainer
+	if _expect(lines_box.get_child_count() == 1, "blank added line renders one row"):
+		var blank_label: RichTextLabel = (lines_box.get_child(0) as PanelContainer).get_child(0) as RichTextLabel
+		if _expect(is_instance_valid(blank_label), "blank added row uses RichTextLabel"):
+			_expect_equal(blank_label.get_parsed_text(), "+ ", "a blank added line renders as a bare + row")
 	popup.hide()
 	popup.queue_free()
 	await _wait_frames(2)

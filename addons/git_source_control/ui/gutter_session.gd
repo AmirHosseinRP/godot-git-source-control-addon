@@ -623,9 +623,11 @@ func _change_window_anchor(hunk_index: int, clicked_line: int = -1) -> Vector2i:
 	return Vector2i(position)
 
 
-## The visible CodeEdit area is the script-window limit. ChangePopup also caps
-## itself at 80% of the usable screen, so neither a long line nor a tall diff can
-## force an oversized window.
+## The visible CodeEdit area is passed to the change window as a fallback size
+## cap, used only when screen metrics are unavailable (headless runs). The
+## window's real caps are 80% of the usable screen and the editor window, so a
+## tall diff never collapses into a small scrolling strip while the screen
+## still has room.
 func _change_window_script_size() -> Vector2i:
 	if not is_instance_valid(code_edit):
 		return Vector2i.ZERO

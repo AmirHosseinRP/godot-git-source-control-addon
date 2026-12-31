@@ -1,8 +1,14 @@
 @tool
 extends PopupPanel
 ## Shows one Git change: removed lines in red, added lines in green, and the
-## rollback action at the top. Changed words receive a stronger colour inside
-## the lighter whole-line tint.
+## rollback action in the first toolbar row. Partially changed words keep the
+## stronger inline highlight; a fully added or removed line renders as one
+## clean tinted row, the way modern diff views do.
+##
+## The window grows to fit all of its content and scrolls only when the
+## content exceeds its caps: 80% of the usable screen and the editor window.
+## The caller-supplied script area is only a fallback bound for contexts
+## without screen metrics, such as headless test runs.
 ##
 ## Opening this window never changes any text. The rollback button at the top
 ## emits rollback_requested, and the gutter session performs the actual, fully
@@ -25,13 +31,13 @@ var _hunk: Dictionary = {}
 var _baseline_is_new := false
 var _baseline_name := "Git index"
 var _line_entries: Array[Dictionary] = []
-var _header_label: Label
 var _rollback_button: Button
 var _close_button: Button
+var _kind_dot: Panel
+var _header_label: Label
 var _summary_label: Label
 var _margin: MarginContainer
 var _info_row: HBoxContainer
-var _separator: HSeparator
 var _scroll: ScrollContainer
 var _lines_box: VBoxContainer
 var _code_font: Font
@@ -50,10 +56,10 @@ func _init() -> void:
 	_built = true
 	var margin := MarginContainer.new()
 	margin.custom_minimum_size = Vector2.ZERO
-	margin.add_theme_constant_override("margin_left", 6)
-	margin.add_theme_constant_override("margin_right", 6)
-	margin.add_theme_constant_override("margin_top", 6)
-	margin.add_theme_constant_override("margin_bottom", 6)
+	margin.add_theme_constant_override("margin_left", 10)
+	margin.add_theme_constant_override("margin_right", 10)
+	margin.add_theme_constant_override("margin_top", 10)
+	margin.add_theme_constant_override("margin_bottom", 10)
 	# A Window does not stretch its children on its own; anchoring to the full
 	# rect is what lets the diff area actually use the window's height.
 	add_child(margin)
@@ -61,26 +67,28 @@ func _init() -> void:
 	_margin = margin
 	var content := VBoxContainer.new()
 	content.custom_minimum_size = Vector2.ZERO
-	content.add_theme_constant_override("separation", 4)
+	content.add_theme_constant_override("separation", 8)
 	margin.add_child(content)
 
-	# The rollback action owns the very top row of the window, above everything
-	# else, exactly as requested.
+	# The rollback action owns the very first row: a compact button on the left
+	# with the close control at the far right, never a full-width button.
 	var action_row := HBoxContainer.new()
 	action_row.custom_minimum_size = Vector2.ZERO
-	action_row.add_theme_constant_override("separation", 6)
+	action_row.add_theme_constant_override("separation", 8)
 	content.add_child(action_row)
 	_rollback_button = Button.new()
 	_rollback_button.name = "RollbackButton"
 	_rollback_button.text = "Rollback this change"
 	_rollback_button.custom_minimum_size = Vector2.ZERO
 	_rollback_button.flat = false
-	_rollback_button.clip_text = true
-	_rollback_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_rollback_button.focus_mode = Control.FOCUS_NONE
-	_rollback_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_rollback_button.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_rollback_button.pressed.connect(_on_rollback_pressed)
 	action_row.add_child(_rollback_button)
+	var action_spacer := Control.new()
+	action_spacer.custom_minimum_size = Vector2.ZERO
+	action_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	action_row.add_child(action_spacer)
 	_close_button = Button.new()
 	_close_button.name = "CloseButton"
 	_close_button.custom_minimum_size = Vector2.ZERO
@@ -96,6 +104,15 @@ func _init() -> void:
 	info_row.add_theme_constant_override("separation", 8)
 	content.add_child(info_row)
 	_info_row = info_row
+	_kind_dot = Panel.new()
+	_kind_dot.name = "KindDot"
+	_kind_dot.custom_minimum_size = Vector2(10.0, 10.0)
+	_kind_dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var dot_style := StyleBoxFlat.new()
+	dot_style.bg_color = GitColors.color_for("modified", true)
+	dot_style.set_corner_radius_all(3)
+	_kind_dot.add_theme_stylebox_override("panel", dot_style)
+	info_row.add_child(_kind_dot)
 	_header_label = Label.new()
 	_header_label.text = ""
 	_header_label.custom_minimum_size = Vector2.ZERO
@@ -108,11 +125,6 @@ func _init() -> void:
 	_summary_label.size_flags_horizontal = Control.SIZE_SHRINK_END
 	info_row.add_child(_summary_label)
 
-	var separator := HSeparator.new()
-	separator.custom_minimum_size = Vector2.ZERO
-	content.add_child(separator)
-	_separator = separator
-
 	_scroll = ScrollContainer.new()
 	_scroll.name = "DiffScroll"
 	_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -124,7 +136,9 @@ func _init() -> void:
 	_lines_box = VBoxContainer.new()
 	_lines_box.name = "DiffLines"
 	_lines_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_lines_box.add_theme_constant_override("separation", 1)
+	# Contiguous rows: a removed block and an added block each render as one
+	# connected, rounded region rather than a stack of separate pills.
+	_lines_box.add_theme_constant_override("separation", 0)
 	_scroll.add_child(_lines_box)
 
 
@@ -142,6 +156,7 @@ func configure(dark_theme: bool, scale_factor: float = 1.0) -> void:
 			_code_font_size = 16
 		_rollback_button.icon = theme.get_icon("Reload", "EditorIcons")
 		_close_button.icon = theme.get_icon("Close", "EditorIcons")
+		_apply_window_style(theme)
 	if _code_font == null:
 		_code_font = ThemeDB.fallback_font
 	if _close_button.icon == null:
@@ -149,12 +164,14 @@ func configure(dark_theme: bool, scale_factor: float = 1.0) -> void:
 	_update_header_font_sizes()
 	for entry in _line_entries:
 		_apply_line_style(entry)
+	_style_rows()
 
 
 ## Show one hunk's previous and new lines. anchor_position is in screen
 ## coordinates, as returned by Control.get_screen_position(). The optional
-## script_area_size is the visible CodeEdit area; the popup is also capped at 80%
-## of the usable screen. Scrollbars appear only when content exceeds those caps.
+## script_area_size is a fallback cap only used when screen metrics are
+## unavailable (headless runs); the real caps are 80% of the usable screen and
+## the editor window. Scrollbars appear only when content exceeds those caps.
 func show_hunk(
 	hunk: Dictionary,
 	baseline_is_new: bool,
@@ -169,16 +186,18 @@ func show_hunk(
 	_script_area_size = script_area_size
 	if _code_font == null:
 		_code_font = ThemeDB.fallback_font
-	_rebuild_lines()
-	_update_labels()
 	_usable_screen_rect = _screen_rect_at(anchor_position)
 	_popup_bounds = popup_position_bounds(_usable_screen_rect, _parent_window_size())
 	_size_limit = calculate_size_limit(_script_area_size, _usable_screen_rect.size)
+	_clamp_limit_to_window()
+	_rebuild_lines()
+	_update_labels()
 	_apply_layout_density()
 	_update_rollback_button()
 	if _is_compact_layout():
 		_rollback_button.text = "Rollback"
 	_update_header_font_sizes()
+	_update_scroll_minimum()
 	max_size = _size_limit
 	min_size = Vector2i.ZERO
 	var target_size := fit_size(_desired_size(), _size_limit)
@@ -187,26 +206,25 @@ func show_hunk(
 	grab_focus()
 	_scroll.scroll_vertical = 0
 	_scroll.scroll_horizontal = 0
-	# Font metrics include the code, but the final control layout and popup
-	# stylebox margins are only known after opening. Correct from measured
-	# content, never from an arbitrary 640px/460px ceiling.
+	# The measured control minimums settle after opening; converge on them
+	# instead of trusting the very first layout.
 	_fit_passes = 0
 	call_deferred("_fit_to_content")
 
 
-## The script area and 80%-of-screen limits are independent. A zero component
-## means that limit is unknown and does not constrain the corresponding axis.
+## The screen ratio is the popup's real growth cap. The caller's area is only
+## used per axis when screen metrics are unknown, so headless runs still have
+## an explicit bound. A zero component means that axis is unconstrained.
 static func calculate_size_limit(script_area_size: Vector2i, screen_size: Vector2i) -> Vector2i:
-	var screen_limit := Vector2i.ZERO
+	var result := Vector2i.ZERO
 	if screen_size.x > 0:
-		screen_limit.x = maxi(1, int(floor(float(screen_size.x) * SCREEN_SIZE_RATIO)))
+		result.x = maxi(1, int(floor(float(screen_size.x) * SCREEN_SIZE_RATIO)))
 	if screen_size.y > 0:
-		screen_limit.y = maxi(1, int(floor(float(screen_size.y) * SCREEN_SIZE_RATIO)))
-	var result := screen_limit
-	if script_area_size.x > 0:
-		result.x = script_area_size.x if result.x <= 0 else mini(result.x, script_area_size.x)
-	if script_area_size.y > 0:
-		result.y = script_area_size.y if result.y <= 0 else mini(result.y, script_area_size.y)
+		result.y = maxi(1, int(floor(float(screen_size.y) * SCREEN_SIZE_RATIO)))
+	if result.x <= 0 and script_area_size.x > 0:
+		result.x = script_area_size.x
+	if result.y <= 0 and script_area_size.y > 0:
+		result.y = script_area_size.y
 	return result
 
 
@@ -236,12 +254,13 @@ static func popup_position_bounds(screen_bounds: Rect2i, parent_window_size: Vec
 	return screen_bounds
 
 
-## Converge on the measured content size after layout, stopping at the script/screen
-## limits. This can correct both an undersized first layout and an oversized one.
+## Converge on the measured content size after layout, stopping at the size
+## limit. This can correct both an undersized first layout and an oversized one.
 func _fit_to_content() -> void:
 	if not visible or not is_instance_valid(_scroll) or not is_instance_valid(_lines_box):
 		return
 	_fit_passes += 1
+	_update_scroll_minimum()
 	var fitted := fit_size(_desired_size(), _size_limit)
 	if fitted != size:
 		size = fitted
@@ -323,6 +342,7 @@ func _rebuild_lines() -> void:
 	var hidden: int = (old_lines.size() + new_lines.size()) - shown
 	if hidden > 0:
 		_add_line("… %d more line%s" % [hidden, "" if hidden == 1 else "s"], "note")
+	_style_rows()
 
 
 ## Keep both sides visible in large hunks. Each side gets up to half the budget;
@@ -455,10 +475,15 @@ func _line_similarity(original: String, modified: String) -> float:
 	return float(prefix + suffix) / float(longest)
 
 
-func _whole_line_spans(text: String) -> Array:
-	if text.is_empty():
-		return []
-	return [{"start": 0, "end": text.length()}]
+## Whole-line spans for fully added or removed rows. The result must be a
+## typed Array[Dictionary]: InlineDiff.segments() rejects untyped arrays at
+## call time, which previously aborted row rendering and left empty tinted
+## rows for added and deleted lines.
+func _whole_line_spans(text: String) -> Array[Dictionary]:
+	var spans: Array[Dictionary] = []
+	if not text.is_empty():
+		spans.append({"start": 0, "end": text.length()})
+	return spans
 
 
 func _strip_newline(line: String) -> String:
@@ -473,6 +498,10 @@ func _strip_newline(line: String) -> String:
 
 
 func _add_line(text: String, kind: String, changed_spans: Array = []) -> void:
+	# Normalize to a typed array here so every stored entry is always valid
+	# input for InlineDiff.segments(), whatever produced the spans.
+	var spans: Array[Dictionary] = []
+	spans.assign(changed_spans)
 	var panel := PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var label := RichTextLabel.new()
@@ -489,7 +518,7 @@ func _add_line(text: String, kind: String, changed_spans: Array = []) -> void:
 	var entry := {
 		"text": text,
 		"kind": kind,
-		"changed_spans": changed_spans.duplicate(true),
+		"changed_spans": spans,
 		"panel": panel,
 		"label": label,
 		"rendered_text": text,
@@ -512,11 +541,10 @@ func _apply_line_style(entry: Dictionary) -> void:
 		background = Color(0.0, 0.0, 0.0, 0.0)
 	var style := StyleBoxFlat.new()
 	style.bg_color = background
-	style.set_corner_radius_all(int(roundf(3.0 * _scale)))
-	style.content_margin_left = int(roundf(6.0 * _scale))
-	style.content_margin_right = int(roundf(6.0 * _scale))
-	style.content_margin_top = int(roundf(1.0 * _scale))
-	style.content_margin_bottom = int(roundf(1.0 * _scale))
+	style.content_margin_left = _line_horizontal_padding()
+	style.content_margin_right = _line_horizontal_padding()
+	style.content_margin_top = _line_vertical_padding()
+	style.content_margin_bottom = _line_vertical_padding()
 	panel.add_theme_stylebox_override("panel", style)
 
 	label.modulate = Color.WHITE
@@ -534,14 +562,20 @@ func _apply_line_style(entry: Dictionary) -> void:
 		entry["rendered_text"] = str(entry.get("text", ""))
 		entry["segments"] = []
 	else:
-		var prefix := "- " if kind == "removed" else "+ "
 		var text := str(entry.get("text", ""))
 		var spans: Array = entry.get("changed_spans", [])
 		var segments: Array = InlineDiff.segments(text, spans)
-		var rendered := _escape_bbcode(prefix)
+		var prefix := "- " if kind == "removed" else "+ "
+		# A fully added or removed line is already announced by its tint; only
+		# partially changed words get the stronger inline highlight.
+		var whole_line := _spans_cover_whole_line(spans, text)
+		var rendered := "[color=#%s]%s[/color] " % [
+			colors["word_text"].to_html(false),
+			_escape_bbcode(prefix.substr(0, 1)),
+		]
 		for segment in segments:
 			var segment_text := _escape_bbcode(str(segment.get("text", "")))
-			if bool(segment.get("changed", false)):
+			if bool(segment.get("changed", false)) and not whole_line:
 				rendered += "[color=#%s][bgcolor=#%s]%s[/bgcolor][/color]" % [
 					colors["word_text"].to_html(false),
 					colors["word_background"].to_html(false),
@@ -553,6 +587,45 @@ func _apply_line_style(entry: Dictionary) -> void:
 		entry["rendered_text"] = prefix + text
 		entry["segments"] = segments
 	_update_line_minimum_size(entry)
+
+
+## True when the changed spans already cover the entire line, meaning the row
+## tint alone tells the story and no word-level highlight is needed.
+func _spans_cover_whole_line(spans: Array, text: String) -> bool:
+	if text.is_empty() or spans.is_empty():
+		return true
+	if spans.size() != 1:
+		return false
+	var span: Dictionary = spans[0]
+	return int(span.get("start", -1)) == 0 and int(span.get("end", -1)) == text.length()
+
+
+## Shape the rendered rows into connected blocks: the first row of each
+## removed/added group rounds its top corners, the last rounds its bottom
+## corners, and every row between them is square so the group reads as one.
+func _style_rows() -> void:
+	var previous_kind := ""
+	var radius := _row_corner_radius()
+	for index in range(_line_entries.size()):
+		var entry: Dictionary = _line_entries[index]
+		var kind := str(entry.get("kind", ""))
+		var next_kind := str(_line_entries[index + 1].get("kind", "")) if index + 1 < _line_entries.size() else ""
+		var top := radius if kind != previous_kind else 0
+		var bottom := radius if kind != next_kind else 0
+		previous_kind = kind
+		var panel: PanelContainer = entry.get("panel") as PanelContainer
+		if not is_instance_valid(panel):
+			continue
+		var style := panel.get_theme_stylebox("panel") as StyleBoxFlat
+		if style == null:
+			continue
+		style.set_corner_radius(CORNER_TOP_LEFT, top)
+		style.set_corner_radius(CORNER_TOP_RIGHT, top)
+		style.set_corner_radius(CORNER_BOTTOM_LEFT, bottom)
+		style.set_corner_radius(CORNER_BOTTOM_RIGHT, bottom)
+		if kind == "note":
+			style.content_margin_top = roundf(4.0 * _scale)
+			style.content_margin_bottom = roundf(4.0 * _scale)
 
 
 func _update_line_minimum_size(entry: Dictionary) -> void:
@@ -609,6 +682,12 @@ func _update_labels() -> void:
 		_summary_label.text = ", ".join(parts) + " · vs " + _baseline_name
 	_header_label.tooltip_text = _header_label.text
 	_summary_label.tooltip_text = _summary_label.text
+	var dot_style := _kind_dot.get_theme_stylebox("panel") as StyleBoxFlat
+	if dot_style != null:
+		var dot_key := "modified"
+		if kind == "added" or kind == "deleted":
+			dot_key = kind
+		dot_style.bg_color = GitColors.color_for(dot_key, _dark_theme)
 
 
 func _is_compact_layout() -> bool:
@@ -617,14 +696,14 @@ func _is_compact_layout() -> bool:
 
 func _apply_layout_density() -> void:
 	var compact := _is_compact_layout()
-	var margin_size := 2 if compact else 6
+	var margin_size := 4 if compact else 10
 	_margin.add_theme_constant_override("margin_left", margin_size)
 	_margin.add_theme_constant_override("margin_right", margin_size)
 	_margin.add_theme_constant_override("margin_top", margin_size)
 	_margin.add_theme_constant_override("margin_bottom", margin_size)
-	_info_row.visible = not compact
-	_separator.visible = not compact
+	_summary_label.visible = not compact
 	_close_button.visible = not compact
+	_info_row.visible = not compact
 	_rollback_button.custom_minimum_size = Vector2.ZERO
 	_margin.custom_minimum_size = Vector2.ZERO
 
@@ -649,79 +728,87 @@ func _update_rollback_button() -> void:
 		_rollback_button.tooltip_text = "Replace these lines with the " + _baseline_name + " version in the editor buffer (Ctrl+Z to undo)."
 
 
-## Size from the real font metrics and control minimums. The editor font size
-## already includes UI scale, so it is not multiplied by that scale again.
+## Size straight from the measured control tree: the margin container's
+## minimum already includes the toolbar row and the limit-clamped diff area.
 func _desired_size() -> Vector2i:
-	var popup_chrome := _popup_chrome_size()
-	var chrome := _content_chrome_height()
-	var lines_min := _lines_box.get_combined_minimum_size() if is_instance_valid(_lines_box) else Vector2.ZERO
-	var minimum_diff_height := _scroll.custom_minimum_size.y if is_instance_valid(_scroll) else 0.0
-	var diff_height := maxf(maxf(lines_min.y, _estimated_lines_height()), minimum_diff_height)
-	var horizontal_chrome := popup_chrome.x + 4.0
+	var content_min := Vector2.ZERO
 	if is_instance_valid(_margin):
-		horizontal_chrome += _margin.get_theme_constant("margin_left") + _margin.get_theme_constant("margin_right")
-	if is_instance_valid(_scroll) and size.x > 0 and _scroll.size.x > 0:
-		var measured_chrome := float(size.x) - _scroll.size.x
-		if measured_chrome > 0.0:
-			horizontal_chrome = measured_chrome + 2.0
-	var required_diff_width := maxf(lines_min.x, _longest_line_width())
-	var width := maxf(_content_chrome_width(), required_diff_width) + horizontal_chrome
-	var height := chrome + diff_height + popup_chrome.y + 4.0
+		content_min = _margin.get_combined_minimum_size()
+	var chrome := _popup_chrome_size()
 	return Vector2i(
-		maxi(MIN_DESIRED_SIZE.x, int(ceil(width))),
-		maxi(MIN_DESIRED_SIZE.y, int(ceil(height)))
+		maxi(MIN_DESIRED_SIZE.x, int(ceil(content_min.x + chrome.x))),
+		maxi(MIN_DESIRED_SIZE.y, int(ceil(content_min.y + chrome.y)))
 	)
 
 
-func _content_chrome_width() -> float:
-	if not is_instance_valid(_margin) or _margin.get_child_count() == 0:
+## The diff scroll area asks for exactly the room its rows need, clamped by the
+## remaining size limit, so the window fits all of its content and scrolls only
+## beyond the cap. Scrollbar thickness is pre-compensated so one axis's bar
+## never makes the other axis scroll spuriously.
+func _update_scroll_minimum() -> void:
+	if not is_instance_valid(_scroll) or not is_instance_valid(_lines_box) or not is_instance_valid(_margin):
+		return
+	var lines_min: Vector2 = _lines_box.get_combined_minimum_size()
+	_scroll.custom_minimum_size = lines_min
+	var total: Vector2 = _margin.get_combined_minimum_size() + _popup_chrome_size()
+	var scroll_min := lines_min
+	if _size_limit.y > 0:
+		var overflow_y := total.y - float(_size_limit.y)
+		if overflow_y > 0.0:
+			scroll_min.y = maxf(0.0, scroll_min.y - overflow_y)
+			var bar := _scroll_bar_thickness(true)
+			if _size_limit.x <= 0 or total.x + bar <= float(_size_limit.x):
+				scroll_min.x += bar
+	if _size_limit.x > 0:
+		var overflow_x := total.x - float(_size_limit.x)
+		if overflow_x > 0.0:
+			scroll_min.x = maxf(0.0, scroll_min.x - overflow_x)
+			var bar := _scroll_bar_thickness(false)
+			if _size_limit.y <= 0 or total.y + bar <= float(_size_limit.y):
+				scroll_min.y += bar
+	_scroll.custom_minimum_size = scroll_min
+
+
+func _scroll_bar_thickness(vertical: bool) -> float:
+	if not is_instance_valid(_scroll):
 		return 0.0
-	var result := 0.0
-	var content := _margin.get_child(0) as VBoxContainer
-	if not is_instance_valid(content):
-		return result
-	for child in content.get_children():
-		if child == _scroll or not child is Control or not (child as Control).visible:
-			continue
-		result = maxf(result, (child as Control).get_combined_minimum_size().x)
-	return result
-
-
-func _content_chrome_height() -> float:
-	if not is_instance_valid(_margin) or _margin.get_child_count() == 0:
+	var bar := _scroll.get_v_scroll_bar() if vertical else _scroll.get_h_scroll_bar()
+	if bar == null:
 		return 0.0
-	var result: float = _margin.get_theme_constant("margin_top") + _margin.get_theme_constant("margin_bottom")
-	var content := _margin.get_child(0) as VBoxContainer
-	if not is_instance_valid(content):
-		return result
-	var children := content.get_children()
-	var visible_children := 0
-	for child in children:
-		if not child is Control or not (child as Control).visible:
-			continue
-		visible_children += 1
-		if child != _scroll:
-			result += (child as Control).get_combined_minimum_size().y
-	if visible_children > 1:
-		result += content.get_theme_constant("separation") * (visible_children - 1)
-	return result
+	var minimum := bar.get_combined_minimum_size()
+	return minimum.x if vertical else minimum.y
 
 
-func _longest_line_width() -> float:
-	var longest := 0.0
-	for entry in _line_entries:
-		var rendered_text := str(entry.get("rendered_text", entry.get("text", "")))
-		longest = maxf(longest, _measure_code_text(rendered_text) + 2.0 * _line_horizontal_padding())
-	return longest
+## The editor window is a hard bound for embedded popups; it only tightens the
+## limit when real screen metrics are also known.
+func _clamp_limit_to_window() -> void:
+	if _usable_screen_rect.size.x <= 0 or _usable_screen_rect.size.y <= 0:
+		return
+	if _popup_bounds.size.x > 0:
+		_size_limit.x = _popup_bounds.size.x if _size_limit.x <= 0 else mini(_size_limit.x, _popup_bounds.size.x)
+	if _popup_bounds.size.y > 0:
+		_size_limit.y = _popup_bounds.size.y if _size_limit.y <= 0 else mini(_size_limit.y, _popup_bounds.size.y)
 
 
-func _estimated_lines_height() -> float:
-	var height := 0.0
-	for entry in _line_entries:
-		height += _code_line_height() + 2.0 * _line_vertical_padding()
-	if _line_entries.size() > 1:
-		height += float(_line_entries.size() - 1)
-	return height
+## A floating card that matches the editor theme: slightly darker than the
+## editor background, hairline border, rounded corners, and a soft shadow.
+func _apply_window_style(theme: Theme) -> void:
+	if not theme.has_color("base_color", "Editor"):
+		return
+	var base: Color = theme.get_color("base_color", "Editor")
+	var style := StyleBoxFlat.new()
+	if _dark_theme:
+		style.bg_color = base.darkened(0.18)
+		style.border_color = base.darkened(0.34)
+		style.shadow_color = Color(0.0, 0.0, 0.0, 0.32)
+	else:
+		style.bg_color = base.darkened(0.05)
+		style.border_color = base.darkened(0.2)
+		style.shadow_color = Color(0.0, 0.0, 0.0, 0.15)
+	style.set_corner_radius_all(int(roundf(6.0 * _scale)))
+	style.set_border_width_all(1)
+	style.shadow_size = int(roundf(8.0 * _scale))
+	add_theme_stylebox_override("panel", style)
 
 
 func _measure_code_text(text: String) -> float:
@@ -740,11 +827,15 @@ func _code_line_height() -> float:
 
 
 func _line_horizontal_padding() -> float:
-	return roundf(6.0 * _scale)
+	return roundf(8.0 * _scale)
 
 
 func _line_vertical_padding() -> float:
 	return roundf(1.0 * _scale)
+
+
+func _row_corner_radius() -> int:
+	return maxi(2, int(roundf(4.0 * _scale)))
 
 
 func _popup_chrome_size() -> Vector2:

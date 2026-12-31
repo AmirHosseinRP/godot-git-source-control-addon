@@ -17,7 +17,7 @@ This folder is a ready-to-open Godot 4.8 demo repository. The add-on is already 
    - **Green stripe:** added lines
    - **Blue stripe:** modified lines
    - **Red stripe:** deleted lines
-4. **Click a stripe.** The change window fits the code when possible, capped by the visible script area and 80% of the screen. Previous/new lines have light red/green tints, changed words have stronger red/green highlights, and the rollback button is at the top.
+4. **Click a stripe.** The change window fits the code when possible, capped at 80% of the usable screen and by the editor window; scrollbars appear only when the diff exceeds those limits. Previous/new lines have light red/green tints, changed words have stronger red/green highlights, and the rollback button is at the top.
 5. Roll back a change with the button in its window, or use the rollback commands in Godot's **Tools** menu. **Ctrl+Z** undoes the rollback.
 6. Select a line and look right after the code: gray text shows `contributor, relative time, commit message`.
 7. Open the **Git Changes** tab next to **Inspector, Signals, and Groups**. It lists every modified, created, deleted, renamed, and untracked file — click one to open it.
@@ -48,7 +48,7 @@ The project path can be inside a nested Git repository. Normal repositories, wor
 
 - Diffs update from the **live editor buffer**, including unsaved edits.
 - **Added lines get a green stripe, modified lines a blue stripe, and deleted lines a red stripe** beside the line numbers.
-- **Click a stripe** to open the change window. No rollback button is drawn in the gutter, whether hovered or not; the rollback action is in the window. Previous/new lines have light red/green tints, while actual changed words are more strongly red/green. The window grows to fit its content, but is capped at the visible script area and 80% of the usable screen; scrollbars appear only when the diff exceeds those limits.
+- **Click a stripe** to open the change window. No rollback button is drawn in the gutter, whether hovered or not; the rollback action is in the window. Previous/new lines have light red/green tints, while actual changed words are more strongly red/green. The window grows to fit its content, capped at 80% of the usable screen and by the editor window; scrollbars appear only when the diff exceeds those limits.
 - Rollback is available in the change window and through the **Tools → Git Source Control** rollback commands. **Ctrl+Z** undoes a rollback.
 - By default, changes are compared with the **Git index**. This keeps unstaged edits separate from staged changes. Choose **HEAD** when you want both staged and unstaged changes in the gutter.
 - Rollback restores only the selected change, including deleted lines. Other edits are preserved.
