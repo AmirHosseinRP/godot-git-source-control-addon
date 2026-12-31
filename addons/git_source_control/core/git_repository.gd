@@ -5,9 +5,11 @@ extends RefCounted
 
 signal refreshed(snapshot: Dictionary)
 signal baseline_ready(path: String, request_id: int, result: Dictionary)
+signal blame_ready(path: String, request_id: int, result: Dictionary)
 
 const Runner = preload("res://addons/git_source_control/core/git_runner.gd")
 const GitStatus = preload("res://addons/git_source_control/core/git_status.gd")
+const GitBlame = preload("res://addons/git_source_control/core/git_blame.gd")
 
 var project_root := ""
 var git_binary := "git"
@@ -43,6 +45,10 @@ var _snapshot: Dictionary = {}
 var _latest_baselines: Dictionary = {}
 var _pending_baselines: Dictionary = {}
 var _baseline_cache: Dictionary = {}
+var _pending_blame: Dictionary = {}
+var _blame_cache: Dictionary = {}
+var _latest_blame: Dictionary = {}
+var _blame_generation := 0
 var _repository_revision := 0
 
 
@@ -100,6 +106,8 @@ func configure(settings: Dictionary) -> void:
 		_index_fingerprint = ""
 		_index_fingerprint_initialized = false
 		_head_revision = ""
+		_pending_blame.clear()
+		_latest_blame.clear()
 		_invalidate_baselines()
 	elif old_settings.get("baseline", "index") != baseline:
 		_invalidate_baselines()
@@ -129,6 +137,10 @@ func request_refresh(force_baseline: bool = false) -> void:
 	if not _started:
 		return
 	_force_baseline = _force_baseline or force_baseline
+	if force_baseline:
+		# An explicit refresh (save, or the panel's Refresh button) may follow a
+		# commit made outside the editor, so cached line origins are re-read.
+		_invalidate_blame()
 	_next_scan_at = 0
 
 
@@ -160,6 +172,40 @@ func get_snapshot() -> Dictionary:
 	return _snapshot.duplicate(true)
 
 
+## Request per-line origin information for a saved project file.
+## The result is delivered through blame_ready and cached until the repository
+## state changes, so moving the caret inside one file never starts a new Git
+## process. A file that Git cannot blame (untracked, ignored, conflicted,
+## outside the project) gets available=false and an explanatory error.
+func request_blame(path: String, request_id: int) -> void:
+	var normalized := _normalize_resource_path(path)
+	if normalized.is_empty():
+		blame_ready.emit(path, request_id, _unavailable("Only saved files inside the project can be blamed with Git."))
+		return
+	_latest_blame[normalized] = {"id": request_id, "generation": _blame_generation, "revision": _repository_revision}
+	if not _available:
+		blame_ready.emit(normalized, request_id, _unavailable(_error if not _error.is_empty() else "No Git repository was found for this project."))
+		return
+	var status: Dictionary = _snapshot.get("files", {}).get(normalized, {})
+	if bool(status.get("untracked", false)):
+		blame_ready.emit(normalized, request_id, _unavailable("This file is untracked, so Git has no commit history for its lines."))
+		return
+	if bool(status.get("ignored", false)):
+		blame_ready.emit(normalized, request_id, _unavailable("This file is ignored by Git."))
+		return
+	if bool(status.get("conflict", false)):
+		blame_ready.emit(normalized, request_id, _unavailable("Resolve the merge conflict before using Git blame."))
+		return
+	if _blame_cache.has(normalized):
+		var cached: Dictionary = _blame_cache[normalized]
+		if cached["generation"] == _blame_generation and cached["revision"] == _repository_revision:
+			blame_ready.emit(normalized, request_id, cached["result"])
+			return
+	if _pending_blame.has(normalized):
+		return
+	_queue_blame(normalized)
+
+
 func shutdown() -> void:
 	if not _started:
 		return
@@ -170,6 +216,9 @@ func shutdown() -> void:
 	_pending_baselines.clear()
 	_baseline_cache.clear()
 	_latest_baselines.clear()
+	_pending_blame.clear()
+	_blame_cache.clear()
+	_latest_blame.clear()
 
 
 func _start_discovery() -> void:
@@ -216,6 +265,8 @@ func _on_completed(job_id: int, result: Dictionary) -> void:
 			_finish_index(result)
 		"baseline":
 			_finish_baseline(job["path"], result)
+		"blame", "blame_head":
+			_finish_blame(job["path"], str(job["kind"]), result)
 
 
 func _finish_discovery(result: Dictionary) -> void:
@@ -251,6 +302,13 @@ func _finish_discovery(result: Dictionary) -> void:
 	_project_prefix = _normalize_relative_path(lines[1])
 	if not _project_prefix.is_empty():
 		_project_prefix = _project_prefix.trim_suffix("/") + "/"
+	# Git reports its own canonical, symlink-resolved toplevel. When the project
+	# was configured through a different spelling of the same directory (macOS
+	# /var -> /private/var, or a project folder reached through a symlink), the
+	# repository root is restated in the caller's own path space so that
+	# project_root, repository_root, and every derived path always agree. Git
+	# accepts either spelling for -C, so no extra Git round trip is needed.
+	_repository_root = _repository_root_in_project_spelling()
 	_git_dir = project_root.path_join(".git")
 	var root_git_dir := _repository_root.path_join(".git")
 	if DirAccess.dir_exists_absolute(root_git_dir):
@@ -270,6 +328,30 @@ func _finish_discovery(result: Dictionary) -> void:
 	_invalidate_baselines()
 	_next_scan_at = 0
 	_emit_snapshot()
+
+
+## The repository root expressed in the same path spelling as project_root.
+## Git's own answer is kept whenever the two cannot be reconciled by string
+## manipulation, so a surprising configured path can never produce a wrong root.
+func _repository_root_in_project_spelling() -> String:
+	var canonical := _repository_root
+	if project_root.is_empty():
+		return canonical
+	var prefix := _project_prefix.trim_suffix("/")
+	if prefix.is_empty():
+		return project_root
+	var components := prefix.split("/", true)
+	var candidate := project_root
+	for _index in range(components.size()):
+		var parent := candidate.get_base_dir()
+		if parent == candidate:
+			return canonical
+		candidate = parent
+	# Only accept the reconstructed root when joining the project prefix back
+	# reproduces the configured project root exactly.
+	if _normalize_disk_path(candidate.path_join(prefix)) == project_root:
+		return candidate
+	return canonical
 
 
 func _finish_status(result: Dictionary) -> void:
@@ -374,6 +456,7 @@ func _finish_head(result: Dictionary) -> void:
 	if revision != _head_revision:
 		_head_revision = revision
 		_invalidate_baselines()
+		_invalidate_blame()
 		_emit_snapshot()
 
 
@@ -434,11 +517,109 @@ func _cache_and_emit(path: String, latest: Dictionary, result: Dictionary) -> vo
 	baseline_ready.emit(path, int(latest["id"]), result)
 
 
+func _queue_blame(path: String) -> void:
+	var latest: Dictionary = _latest_blame.get(path, {})
+	if latest.is_empty():
+		return
+	var repo_relative := _normalize_relative_path(path.trim_prefix("res://"))
+	if not _project_prefix.is_empty():
+		repo_relative = _project_prefix + repo_relative
+	# --porcelain keeps every line's final line number and commit sha without
+	# quoting paths or reflowing line content.
+	var job_id := _submit(PackedStringArray([
+		"-C", _repository_root, "--literal-pathspecs", "blame", "--porcelain", "--", repo_relative,
+	]), "blame", _repository_revision, path)
+	# A locally modified line has no working-tree commit, so the same line is
+	# also blamed against HEAD. That lets the editor still name the contributor,
+	# date, and commit that last touched the line's content.
+	var head_job_id := _submit(PackedStringArray([
+		"-C", _repository_root, "--literal-pathspecs", "blame", "--porcelain", "HEAD", "--", repo_relative,
+	]), "blame_head", _repository_revision, path)
+	if job_id != -1:
+		_pending_blame[path] = {
+			"job_id": job_id,
+			"head_job_id": head_job_id,
+			"generation": latest["generation"],
+			"revision": latest["revision"],
+			"result": {},
+			"head_result": {},
+		}
+
+
+## Collect one half of the two blame jobs and emit the combined result once
+## both have arrived. kind is "blame" for the working tree, "blame_head" for HEAD.
+func _finish_blame(path: String, kind: String, result: Dictionary) -> void:
+	var pending: Dictionary = _pending_blame.get(path, {})
+	if pending.is_empty():
+		return
+	if kind == "blame_head":
+		pending["head_result"] = result
+	else:
+		pending["result"] = result
+	var latest: Dictionary = _latest_blame.get(path, {})
+	if latest.is_empty():
+		_pending_blame.erase(path)
+		return
+	if latest["generation"] != pending["generation"]:
+		_pending_blame.erase(path)
+		_queue_blame(path)
+		return
+	if pending["result"].is_empty() or pending["head_result"].is_empty():
+		return
+	_pending_blame.erase(path)
+	var blame_result: Dictionary = _build_blame_result(pending["result"], pending["head_result"])
+	_blame_cache[path] = {"generation": latest["generation"], "revision": latest["revision"], "result": blame_result}
+	blame_ready.emit(path, int(latest["id"]), blame_result)
+
+
+func _build_blame_result(working: Dictionary, head: Dictionary) -> Dictionary:
+	var error_text: String = ""
+	if working.get("ok", false):
+		var parsed: Dictionary = GitBlame.parse_porcelain(str(working.get("text", "")))
+		if not str(parsed.get("error", "")).is_empty():
+			return _unavailable(str(parsed["error"]))
+		var head_lines: Array = []
+		var head_text: String = ""
+		if head.get("ok", false):
+			var parsed_head: Dictionary = GitBlame.parse_porcelain(str(head.get("text", "")))
+			if str(parsed_head.get("error", "")).is_empty():
+				head_lines = parsed_head.get("lines", [])
+				head_text = GitBlame.reconstruct_text(str(head.get("text", "")))
+		else:
+			# An unborn branch has no HEAD to blame; the working-tree blame is
+			# still correct and simply has no committed origins.
+			head_lines = []
+			head_text = ""
+		return {
+			"available": true,
+			"error": "",
+			"lines": parsed.get("lines", []),
+			"head_lines": head_lines,
+			"head_text": head_text,
+		}
+	error_text = str(working.get("error", "Git could not blame this file."))
+	var missing_object: bool = "no such path" in error_text.to_lower() \
+			or "does not exist" in error_text.to_lower() \
+			or "no such file" in error_text.to_lower()
+	if missing_object:
+		return _unavailable("Git has no commit history for this file yet.")
+	return _unavailable(error_text if not error_text.is_empty() else "Git could not blame this file.")
+
+
 func _invalidate_baselines() -> void:
 	_baseline_generation += 1
 	_baseline_cache.clear()
 	# In-flight requests are still tracked. Their results are checked against
 	# the latest generation before they reach an editor.
+
+
+## Blame describes committed lines, so it is only dropped when the repository
+## itself moved (a new commit, a different project, a forced refresh) rather
+## than on every ordinary working-tree change. This keeps the inline blame
+## stable while the user types.
+func _invalidate_blame() -> void:
+	_blame_generation += 1
+	_blame_cache.clear()
 
 
 func _emit_snapshot() -> void:

@@ -9,6 +9,7 @@ const Session = preload("res://addons/git_source_control/ui/gutter_session.gd")
 
 var repository: RefCounted
 var gutters_enabled := true
+var inline_blame_enabled := true
 var _script_editor: ScriptEditor
 var _sessions: Dictionary = {}
 var _known_paths: Dictionary = {}
@@ -23,6 +24,7 @@ func setup(repository_ref: RefCounted) -> void:
 	_script_editor = EditorInterface.get_script_editor()
 	repository.refreshed.connect(_on_repository_refreshed)
 	repository.baseline_ready.connect(_on_baseline_ready)
+	repository.blame_ready.connect(_on_blame_ready)
 	if not _script_editor.editor_script_changed.is_connected(_on_script_changed):
 		_script_editor.editor_script_changed.connect(_on_script_changed)
 		_script_editor.script_close.connect(_on_script_closed)
@@ -34,6 +36,49 @@ func set_gutters_enabled(value: bool) -> void:
 	for session in _sessions.values():
 		session.set_enabled(value)
 	_emit_status()
+
+
+func set_inline_blame_enabled(value: bool) -> void:
+	inline_blame_enabled = value
+	for session in _sessions.values():
+		session.set_inline_blame_enabled(value)
+
+
+## The Git gutter session of the file the user is looking at, or null.
+func get_current_session() -> RefCounted:
+	var editor := _current_code_edit()
+	if editor == null:
+		return null
+	return _sessions.get(editor.get_instance_id(), null)
+
+
+## The Git gutter session bound to a res:// path, or null when that file is
+## not open. Used by the Git Changes tab to jump to a change inside an open tab.
+func get_session_for_path(resource_path: String) -> RefCounted:
+	var normalized := resource_path.replace("\\", "/").simplify_path()
+	for session in _sessions.values():
+		if str(session.get("path")) == normalized:
+			return session
+	return null
+
+
+## The changed-line numbers a session knows about, in ascending order. The
+## Git Changes tab uses this to open a file directly on its first change.
+func get_changed_lines(resource_path: String) -> PackedInt32Array:
+	var session: RefCounted = get_session_for_path(resource_path)
+	if session == null:
+		return PackedInt32Array()
+	var diff: Dictionary = session.get("diff")
+	var lines: Dictionary = {}
+	for line in diff.get("line_markers", {}):
+		lines[int(line)] = true
+	for line in diff.get("deleted_markers", {}):
+		lines[int(line)] = true
+	var result := PackedInt32Array()
+	for line in lines:
+		result.append(int(line))
+	result.sort()
+	return result
 
 
 func set_baseline() -> void:
@@ -266,6 +311,16 @@ func _on_repository_refreshed(snapshot: Dictionary) -> void:
 	_emit_status()
 
 
+func _on_blame_ready(path: String, request_id: int, result: Dictionary) -> void:
+	var changed := false
+	for session in _sessions.values():
+		if session.path == path:
+			session.apply_blame(request_id, result)
+			changed = true
+	if changed:
+		_emit_status()
+
+
 func _on_baseline_ready(path: String, request_id: int, result: Dictionary) -> void:
 	var changed := false
 	for session in _sessions.values():
@@ -310,6 +365,8 @@ func dispose() -> void:
 			repository.refreshed.disconnect(_on_repository_refreshed)
 		if repository.baseline_ready.is_connected(_on_baseline_ready):
 			repository.baseline_ready.disconnect(_on_baseline_ready)
+		if repository.blame_ready.is_connected(_on_blame_ready):
+			repository.blame_ready.disconnect(_on_blame_ready)
 	if is_instance_valid(_script_editor):
 		if _script_editor.editor_script_changed.is_connected(_on_script_changed):
 			_script_editor.editor_script_changed.disconnect(_on_script_changed)

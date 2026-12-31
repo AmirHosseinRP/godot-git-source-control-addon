@@ -5,16 +5,19 @@ extends VBoxContainer
 
 signal refresh_requested
 signal settings_requested
+signal changes_requested
 signal quick_setting_changed(key: String, value: bool)
 
 const GitColors = preload("res://addons/git_source_control/ui/git_colors.gd")
 const SettingsDialog = preload("res://addons/git_source_control/ui/settings_dialog.gd")
 
+var _changes_button: Button
 var _branch_label: Label
 var _status_label: Label
 var _details_label: Label
 var _gutter_toggle: CheckBox
 var _filesystem_toggle: CheckBox
+var _blame_toggle: CheckBox
 var _settings := {}
 var _snapshot: Dictionary = {}
 var _editor_status := "Open a saved script to see Git line changes."
@@ -50,6 +53,12 @@ func _ready() -> void:
 	settings_button.icon = EditorInterface.get_editor_theme().get_icon("Tools", "EditorIcons")
 	settings_button.pressed.connect(_on_settings_pressed)
 	header.add_child(settings_button)
+	_changes_button = Button.new()
+	_changes_button.text = "Changed files"
+	_changes_button.tooltip_text = "Open the Git Changes tab and click a file to open it"
+	_changes_button.icon = EditorInterface.get_editor_theme().get_icon("FileList", "EditorIcons")
+	_changes_button.pressed.connect(_on_changes_pressed)
+	header.add_child(_changes_button)
 	add_child(header)
 	_status_label = Label.new()
 	_status_label.text = "Looking for a Git repository…"
@@ -70,6 +79,10 @@ func _ready() -> void:
 	_filesystem_toggle.text = "FileSystem badges"
 	_filesystem_toggle.toggled.connect(_on_filesystem_toggled)
 	options.add_child(_filesystem_toggle)
+	_blame_toggle = CheckBox.new()
+	_blame_toggle.text = "Inline blame"
+	_blame_toggle.toggled.connect(_on_blame_toggled)
+	options.add_child(_blame_toggle)
 	var legend := RichTextLabel.new()
 	legend.bbcode_enabled = true
 	legend.fit_content = true
@@ -87,6 +100,7 @@ func set_settings(settings: Dictionary) -> void:
 	_updating_toggles = true
 	_gutter_toggle.button_pressed = bool(settings.get("gutters_enabled", true))
 	_filesystem_toggle.button_pressed = bool(settings.get("filesystem_enabled", true))
+	_blame_toggle.button_pressed = bool(settings.get("inline_blame_enabled", true))
 	_updating_toggles = false
 	_update_labels()
 
@@ -151,3 +165,12 @@ func _on_gutter_toggled(value: bool) -> void:
 func _on_filesystem_toggled(value: bool) -> void:
 	if not _updating_toggles:
 		quick_setting_changed.emit("filesystem_enabled", value)
+
+
+func _on_blame_toggled(value: bool) -> void:
+	if not _updating_toggles:
+		quick_setting_changed.emit("inline_blame_enabled", value)
+
+
+func _on_changes_pressed() -> void:
+	changes_requested.emit()

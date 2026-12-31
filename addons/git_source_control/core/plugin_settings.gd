@@ -5,6 +5,8 @@ const PREFIX := "git_source_control/"
 const DEFAULTS := {
 	"gutters_enabled": true,
 	"filesystem_enabled": true,
+	"changes_tab_enabled": true,
+	"inline_blame_enabled": true,
 	"show_untracked": true,
 	"show_ignored": false,
 	"baseline": "index",
@@ -15,6 +17,8 @@ const DEFAULTS := {
 const PROJECT_KEYS := {
 	"gutters_enabled": "gutter/enabled",
 	"filesystem_enabled": "filesystem/enabled",
+	"changes_tab_enabled": "changes/enabled",
+	"inline_blame_enabled": "gutter/inline_blame",
 	"show_untracked": "gutter/show_untracked",
 	"show_ignored": "filesystem/show_ignored",
 	"baseline": "gutter/baseline",
@@ -42,6 +46,8 @@ static func validate(input: Dictionary) -> Dictionary:
 			settings[key] = input[key]
 	settings["gutters_enabled"] = bool(settings["gutters_enabled"])
 	settings["filesystem_enabled"] = bool(settings["filesystem_enabled"])
+	settings["changes_tab_enabled"] = bool(settings["changes_tab_enabled"])
+	settings["inline_blame_enabled"] = bool(settings["inline_blame_enabled"])
 	settings["show_untracked"] = bool(settings["show_untracked"])
 	settings["show_ignored"] = bool(settings["show_ignored"])
 	settings["baseline"] = str(settings["baseline"])

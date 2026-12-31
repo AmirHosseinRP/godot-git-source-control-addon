@@ -3,7 +3,10 @@ extends SceneTree
 
 const SUITES := [
 	"res://tests/line_diff_test.gd",
+	"res://tests/inline_diff_test.gd",
+	"res://tests/change_popup_test.gd",
 	"res://tests/git_status_test.gd",
+	"res://tests/git_blame_test.gd",
 	"res://tests/git_repository_integration_test.gd",
 	"res://tests/run_editor_tests.gd",
 ]

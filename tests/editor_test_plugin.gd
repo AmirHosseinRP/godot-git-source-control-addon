@@ -18,6 +18,8 @@ const RESTORED_PATH: String = "res://scripts/restored.gd"
 const IGNORED_PATH: String = "res://ignored.log"
 const SHADER_PATH: String = "res://demo.gdshader"
 const GitStatus = preload("res://addons/git_source_control/core/git_status.gd")
+const LineDiff = preload("res://addons/git_source_control/core/line_diff.gd")
+const GitColors = preload("res://addons/git_source_control/ui/git_colors.gd")
 
 const CLEAN_TEXT: String = "extends RefCounted\n# CLEAN\nfunc value() -> String:\n\treturn \"clean\""
 const CHANGED_BASELINE: String = "extends RefCounted\n# FIRST\nfunc first() -> String:\n\treturn \"first original\"\n# MIDDLE\nfunc middle() -> String:\n\treturn \"keep middle\"\n# LAST\nfunc last() -> String:\n\treturn \"last original\""
@@ -60,6 +62,7 @@ var _latest_snapshot: Dictionary = {}
 var _filesystem_changed_count: int = 0
 var _baseline_events: Array[Dictionary] = []
 var _last_editor_status: String = ""
+var _session_notices: Array[Dictionary] = []
 var _tree_originals: Dictionary = {}
 
 
@@ -117,7 +120,9 @@ func _run() -> void:
 	if not _fatal:
 		await _test_clean_gutters_and_callback()
 	if not _fatal:
-		await _test_hover_and_rollback_popup()
+		await _test_stripe_click_and_rollback_popup()
+	if not _fatal:
+		await _test_popup_stale_and_reindexed_changes()
 	if not _fatal:
 		await _test_live_diff_and_hunk_rollback()
 	if not _fatal:
@@ -128,6 +133,14 @@ func _run() -> void:
 		_test_shader_resource()
 	if not _fatal:
 		await _test_shader_editor_session_and_rollback()
+	if not _fatal:
+		await _test_gutter_real_mouse_hover_regression()
+	if not _fatal:
+		await _test_gutter_indicators_and_rollback_command()
+	if not _fatal:
+		await _test_inline_blame_on_selected_line()
+	if not _fatal:
+		await _test_changes_tab_and_open_file()
 	if not _fatal:
 		await _test_panel_and_settings()
 	if not _fatal:
@@ -217,6 +230,9 @@ func _test_repository_and_panel() -> void:
 	_expect_equal(_repository.get("_started"), true, "repository worker is started")
 	_expect_equal(_repository.get("_runner").get("_running"), true, "real Git background runner is running")
 	_expect(_panel.is_inside_tree() and _panel.get_parent() != null, "Git Source Control panel is created inside EditorNode")
+	var plugin_script: Script = _plugin.get_script() as Script
+	var plugin_source: String = str(plugin_script.get("source_code")) if plugin_script != null else ""
+	_expect(not plugin_source.contains("push_toast") and not plugin_source.contains("get_editor_toaster"), "editor actions do not create any EditorToaster toast notifications")
 	_expect_equal(_panel.name, "GitSourceControlPanel", "source control panel has its expected native node name")
 	var branch_label: Label = _panel.get("_branch_label") as Label
 	var status_label: Label = _panel.get("_status_label") as Label
@@ -442,14 +458,18 @@ func _test_installed_custom_draw_callback() -> void:
 			_expect_equal(callback.get_object(), session, "native gutter callback targets the real gutter session")
 			_expect_equal(callback.get_method(), "_draw_line", "native gutter callback is the actual _draw_line method")
 			_invoke_draw_callback_safely(probe, session, gutter, "native custom gutter")
+			session.call("_draw_line", 1, gutter, Rect2(0, 10, 14, 18))
+			session.call("_draw_line", 4, gutter, Rect2(0, 70, 14, 18))
+			var drawn_rects: Dictionary = session.get("_visible_rects")
+			_expect(not drawn_rects.has(1) and drawn_rects.has(4), "jump-scroll draw pass clears stale gutter rectangles instead of retaining earlier lines")
 	_gutter_manager.call("_scan_editors")
 	_expect(not sessions.has(probe_id), "normal manager scan disposes a non-open CodeEdit fixture without retaining a session")
 	probe.queue_free()
 	await _wait_frames(2)
 
 
-func _test_hover_and_rollback_popup() -> void:
-	_begin_phase("visible GDScript hover arrow and real rollback PopupMenu")
+func _test_stripe_click_and_rollback_popup() -> void:
+	_begin_phase("stripe click opens the real change window without a gutter rollback icon")
 	var context: Dictionary = await _open_script(CHANGED_PATH)
 	if context.is_empty():
 		_fatal = true
@@ -460,7 +480,7 @@ func _test_hover_and_rollback_popup() -> void:
 	_expect_diff(session.get("diff"), {
 		3: {"kind": "modified", "hunk": 0},
 		9: {"kind": "modified", "hunk": 1},
-	}, {}, PackedStringArray(["modified", "modified"]), "controlled modified GDScript has both hoverable hunks")
+	}, {}, PackedStringArray(["modified", "modified"]), "controlled modified GDScript has two clickable hunks")
 	EditorInterface.set_main_screen_editor("Script")
 	await _wait_frames(2)
 	_expect(_script_editor.is_visible_in_tree(), "Script main screen is visible before the hover regression")
@@ -481,54 +501,134 @@ func _test_hover_and_rollback_popup() -> void:
 	if not _expect(hunk_index >= 0, "controlled hover line has a real Git hunk"):
 		return
 	var text_before: String = editor.text
-	session.call("_show_hover", hovered_line)
-	var hover_line: int = int(session.get("_hover_line"))
-	_expect_equal(hover_line, hovered_line, "_show_hover sets the requested controlled line")
-	_expect(hover_line >= 0 and hover_line < editor.get_line_count(), "_show_hover leaves a valid hovered line inside the real CodeEdit")
-	var hover_button: Button = session.get("_hover_button") as Button
-	if not _expect(is_instance_valid(hover_button), "hover session owns a real native Button"):
-		return
-	_expect(hover_button.is_inside_tree() and hover_button.visible, "_show_hover shows the rollback Button flag inside the real editor tree")
-	_expect(hover_button.is_visible_in_tree(), "_show_hover makes the rollback Button visible in the real ScriptEditor tree")
-	_expect_equal(hover_button.z_index, 1, "rollback hover Button remains above the CodeEdit canvas with z_index=1")
-	_expect_equal(hover_button.get_parent(), editor, "rollback hover Button is attached to the actual GDScript CodeEdit")
-	_expect(hover_button.size.x > 0.0 and hover_button.size.y > 0.0, "shown hover Button has a real nonzero gutter hit area")
-	var icon: Texture2D = hover_button.icon
-	_expect(icon != null and icon.get_rid().is_valid(), "hover rollback arrow has a valid native texture RID")
+	_expect(not _object_has_property(session, "_hover_button"), "gutter session no longer owns a per-line hover rollback Button")
+	_expect(not _object_has_property(session, "_top_button"), "gutter session no longer owns a gutter-top rollback Button")
+	_expect(not session.has_method("_draw_rollback_icon") and not session.has_method("_draw_gutter_top_rollback_icon"), "native gutter draws no rollback icons beside stripes")
+	_expect(editor.find_children("GitSourceControlRollbackButton", "Button", true, false).is_empty() and editor.find_children("GitSourceControlGutterRollback", "Button", true, false).is_empty(), "the editor contains no per-line or gutter-top rollback Buttons")
 
-	# Exercise both the hover branch of the native gutter callback and the icon
-	# drawing helper itself. RenderingServer errors are failures of the runner.
-	session.call("_draw_line", hovered_line, gutter, line_rect)
-	var draw_icon: Callable = Callable(session, "_draw_rollback_icon")
-	_expect(draw_icon.is_valid(), "real hover rollback icon draw callback is valid")
-	if draw_icon.is_valid():
-		draw_icon.call(editor.get_canvas_item(), line_rect, EditorInterface.get_editor_scale())
-
-	var menu: PopupMenu = session.get("_menu") as PopupMenu
-	if not _expect(is_instance_valid(menu) and menu.is_inside_tree(), "rollback session owns a real PopupMenu inside the editor tree"):
+	# Clicking the stripe opens the change window.
+	var change_window: PopupPanel = session.get("_change_popup") as PopupPanel
+	if not _expect(is_instance_valid(change_window) and change_window.is_inside_tree(), "gutter session owns a real change window inside the editor tree"):
 		return
-	_expect_equal(menu.get_class(), "PopupMenu", "rollback menu is the native PopupMenu class")
-	_expect_equal(menu.get_parent(), editor, "rollback PopupMenu is attached to the actual GDScript CodeEdit")
-	menu.hide()
+	_expect_equal(change_window.get_parent(), editor, "change window is attached to the actual GDScript CodeEdit")
+	_expect(not change_window.visible, "the change window starts hidden")
 	session.call("_on_gutter_clicked", hovered_line, gutter)
-	var opened: bool = await _wait_until(func() -> bool: return menu.visible, 2000, "gutter click opens the real rollback PopupMenu")
-	_expect(opened, "_on_gutter_clicked makes the rollback PopupMenu visible")
+	var opened: bool = await _wait_until(func() -> bool: return change_window.visible, 2000, "clicking the stripe opens the real change window")
+	_expect(opened, "_on_gutter_clicked makes the change window visible")
 	if opened:
-		_expect_equal(menu.get_item_count(), 1, "rollback PopupMenu has its real single action")
-		if menu.get_item_count() == 1:
-			_expect(menu.get_item_text(0).contains("Rollback this change to Git index"), "rollback PopupMenu describes the real Git-index action; actual=" + menu.get_item_text(0))
-		_expect_equal(int(session.get("_selected_hunk")), hunk_index, "open rollback PopupMenu selected the clicked Git hunk")
-	_expect_equal(editor.text, text_before, "opening the real rollback PopupMenu does not change the GDScript buffer")
+		var entries: Array = change_window.call("get_line_entries")
+		_expect_equal(entries.size(), 2, "the change window shows both the previous and the new line")
+		if entries.size() == 2:
+			_expect_equal(str(entries[0].get("kind", "")), "removed", "the previous line is listed first as removed")
+			_expect_equal(str(entries[1].get("kind", "")), "added", "the new line is listed second as added")
+			_expect_equal(str(entries[0].get("text", "")), "\treturn \"first original\"", "the change window shows the real previous code")
+			_expect_equal(str(entries[1].get("text", "")), "\treturn \"first working\"", "the change window shows the real new code")
+			_expect(str(_changed_segment_text(entries[0])).contains("original"), "the previous line identifies original as the changed word")
+			_expect(str(_changed_segment_text(entries[1])).contains("working"), "the new line identifies working as the changed word")
+			_expect(not (entries[0].get("segments", []) as Array).is_empty() and not (entries[1].get("segments", []) as Array).is_empty(), "both popup lines expose inline changed-word segments")
+		var rendered: VBoxContainer = change_window.get("_lines_box") as VBoxContainer
+		if _expect(is_instance_valid(rendered) and rendered.get_child_count() == 2, "the change window renders one row per diff line"):
+			var removed_panel: PanelContainer = rendered.get_child(0) as PanelContainer
+			var added_panel: PanelContainer = rendered.get_child(1) as PanelContainer
+			_expect(is_instance_valid(removed_panel) and is_instance_valid(added_panel), "both diff rows are real native panels")
+			var removed_style: StyleBoxFlat = removed_panel.get_theme_stylebox("panel") as StyleBoxFlat
+			var added_style: StyleBoxFlat = added_panel.get_theme_stylebox("panel") as StyleBoxFlat
+			if _expect(is_instance_valid(removed_style) and is_instance_valid(added_style), "both diff rows have a real background stylebox"):
+				_expect(removed_style.bg_color.r > removed_style.bg_color.g, "the previous line is highlighted in red")
+				_expect(added_style.bg_color.g > added_style.bg_color.r, "the new line is highlighted in green")
+		var rollback_button: Button = change_window.call("get_rollback_button") as Button
+		if _expect(is_instance_valid(rollback_button), "the change window owns a real rollback Button"):
+			_expect(rollback_button.is_visible_in_tree(), "the rollback Button is visible at the top of the change window")
+			_expect(rollback_button.get_index() == 0 or rollback_button.get_parent().get_index() == 0, "the rollback Button sits in the first row of the change window")
+			_expect(rollback_button.get_parent().get_index() == 0, "the rollback Button's row is the very first child of the window content")
+			_expect(rollback_button.text.contains("Rollback to Git index"), "the rollback Button names the real baseline; actual=" + rollback_button.text)
+		_expect(str(change_window.call("get_summary_text")).contains("1 removed"), "the change window summarises the removed lines; actual=" + str(change_window.call("get_summary_text")))
+		_expect(str(change_window.call("get_header_text")).contains("line 4"), "the change window names the changed line; actual=" + str(change_window.call("get_header_text")))
+		_expect_equal(int(session.get("_selected_hunk")), hunk_index, "the open change window selected the clicked Git hunk")
+		_expect(change_window.size.x > 0.0 and change_window.size.y > 0.0, "the change window has a real nonzero size")
+	_expect_equal(editor.text, text_before, "opening the change window does not change the GDScript buffer")
 	await _wait_frames(2)
-	_expect_equal(editor.text, text_before, "visible rollback PopupMenu still leaves the controlled buffer byte-for-byte unchanged")
-	menu.hide()
-	await _wait_frames(1)
-	session.call("_clear_hover")
-	_expect(not menu.visible, "rollback PopupMenu is hidden after the regression check")
-	_expect(not hover_button.visible, "rollback hover Button is hidden again after the regression check")
-	_expect_equal(int(session.get("_hover_line")), -1, "clearing the completed hover restores the no-hover state")
-	_expect_equal(editor.text, text_before, "hiding the PopupMenu and hover Button does not change editor.text")
-	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "hover and rollback-menu checks never write the controlled GDScript on disk")
+	_expect_equal(editor.text, text_before, "the visible change window still leaves the controlled buffer byte-for-byte unchanged")
+
+	# The rollback button at the top of the window performs the rollback.
+	var expected_after: String = str(LineDiff.rollback(CHANGED_BASELINE, text_before, (session.get("diff") as Dictionary).get("hunks", [])[0]).get("text", ""))
+	var rollback_button2: Button = change_window.call("get_rollback_button") as Button
+	var notices_before: int = _session_notices.size()
+	rollback_button2.emit_signal("pressed")
+	await _wait_frames(2)
+	_expect_equal(_session_notices.size(), notices_before, "successful rollback emits no notice or toast message")
+	_expect_equal(editor.text, expected_after, "the change window's rollback button restores the previous code")
+	_expect(not change_window.visible, "the change window closes after the rollback")
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "the change window never writes the controlled GDScript on disk")
+	editor.undo()
+	await _wait_msec(200)
+	_expect_equal(editor.text, text_before, "the rollback performed from the change window is undoable with CodeEdit.undo()")
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "the change window checks never write the controlled GDScript on disk")
+
+	session.call("_refresh_gutter")
+	_expect(not change_window.visible, "the change window is hidden after the regression check")
+	_expect_equal(editor.text, text_before, "hiding the change window does not change editor.text")
+
+
+func _test_popup_stale_and_reindexed_changes() -> void:
+	_begin_phase("popup rollback follows a reindexed change and rejects a stale change without closing")
+	var context: Dictionary = await _open_script(CHANGED_PATH)
+	if context.is_empty():
+		_fatal = true
+		return
+	var editor: CodeEdit = context["editor"]
+	var session: RefCounted = context["session"]
+	_expect_equal(editor.text, CHANGED_WORKING, "popup reindex regression starts with the exact controlled buffer")
+
+	session.call("open_change_window", 0)
+	var change_window: PopupPanel = session.get("_change_popup") as PopupPanel
+	if not _expect(change_window.visible, "reindexed-change test opens the real change window"):
+		return
+	editor.set_caret_line(0, false)
+	editor.set_caret_column(0, false)
+	editor.insert_text_at_caret("# inserted before\n")
+	await _wait_msec(250)
+	var resolved_index: int = int(session.call("_selected_hunk_index_for_current_diff"))
+	if not _expect(resolved_index >= 0, "popup finds its exact selected hunk after an earlier line reindexes the diff"):
+		return
+	var resolved_hunk: Dictionary = (session.get("diff") as Dictionary).get("hunks", [])[resolved_index]
+	var before_rollback: String = editor.text
+	var expected_after: String = str(LineDiff.rollback(CHANGED_BASELINE, before_rollback, resolved_hunk).get("text", ""))
+	var rollback_button: Button = change_window.call("get_rollback_button") as Button
+	rollback_button.emit_signal("pressed")
+	await _wait_frames(2)
+	_expect_equal(editor.text, expected_after, "popup rollback follows the selected change after hunk reindexing")
+	_expect(editor.get_line(0) == "# inserted before", "reindexed popup rollback preserves the newly inserted earlier line")
+	_expect(not change_window.visible, "successful reindexed rollback closes the change window")
+	editor.undo()
+	await _wait_msec(200)
+	_expect(editor.text.begins_with("# inserted before\n"), "undo restores the pre-rollback buffer with its inserted line")
+	editor.undo()
+	await _wait_msec(200)
+	_expect_equal(editor.text, CHANGED_WORKING, "second undo restores the exact controlled buffer for stale-hunk testing")
+
+	session.call("open_change_window", 0)
+	if not _expect(change_window.visible, "stale-change test reopens the real change window"):
+		return
+	if not _replace_buffer_line(editor, 3, LIVE_FIRST_LINE):
+		return
+	await _wait_msec(250)
+	var notices_before: int = _session_notices.size()
+	var stale_buffer: String = editor.text
+	rollback_button.emit_signal("pressed")
+	await _wait_frames(2)
+	_expect(change_window.visible, "stale popup rollback keeps the change window open")
+	_expect_equal(editor.text, stale_buffer, "stale popup rollback never changes the editor buffer")
+	_expect_equal(_session_notices.size(), notices_before + 1, "stale popup rollback reports exactly one error notice")
+	if _session_notices.size() > notices_before:
+		_expect(bool(_session_notices[-1].get("is_error", false)) and str(_session_notices[-1].get("message", "")).contains("moved"), "stale rollback error explains that the change moved")
+	editor.undo()
+	await _wait_msec(200)
+	_expect_equal(editor.text, CHANGED_WORKING, "undo restores the controlled buffer after the stale-hunk regression")
+	var close_button: Button = change_window.get("_close_button") as Button
+	close_button.emit_signal("pressed")
+	await _wait_frames(2)
+	_expect(not change_window.visible, "stale change window can still be closed normally")
 
 
 func _test_live_diff_and_hunk_rollback() -> void:
@@ -705,12 +805,9 @@ func _test_shader_editor_session_and_rollback() -> void:
 	EditorInterface.set_main_screen_editor("Script")
 	await _wait_frames(2)
 	_expect(_script_editor.is_visible_in_tree(), "Script main screen exposes the real ScriptEditor for shader editing")
-	# In Godot 4.8 EditorInterface.edit_resource() targets InspectorDock rather
-	# than opening a ShaderTextEditor. Activate the real native dock item so
-	# its item_activated signal runs the same load_resource path as double-click.
-	if not await _activate_controlled_file(SHADER_PATH):
-		_fatal = true
-		return
+	# The plugin must activate shaders through the native FileSystem dock.
+	# edit_resource() alone targets the Inspector instead of ShaderTextEditor.
+	_plugin.call("open_file_in_editor", SHADER_PATH, 0)
 	EditorInterface.set_main_screen_editor("Script")
 	var editor_ready: bool = await _wait_until(func() -> bool: return _find_visible_shader_text_editor() != null, 5000, "native Shader Editor dock opens demo.gdshader with a visible CodeEdit")
 	if not editor_ready:
@@ -807,6 +904,343 @@ func _test_shader_editor_session_and_rollback() -> void:
 	var current_script: Script = _script_editor.get_current_script()
 	_expect(current_script != null and current_script.resource_path == CHANGED_PATH, "ScriptEditor current GDScript returns to changed.gd after shader regression")
 	print("EDITOR_TEST INFO: native shader fallback baseline, live diff, rollback/undo, and GDScript mapping checked")
+
+
+## Regression: hovering a changed stripe must not show a rollback button. The stripe
+## itself remains clickable and opens the window containing the only per-hunk
+## rollback control.
+func _test_gutter_real_mouse_hover_regression() -> void:
+	_begin_phase("real gutter hover has no rollback button and stripe click still opens the window")
+	var context: Dictionary = await _open_script(CHANGED_PATH)
+	if context.is_empty():
+		_fatal = true
+		return
+	var editor: CodeEdit = context["editor"]
+	var session: RefCounted = context["session"]
+	EditorInterface.set_main_screen_editor("Script")
+	await _wait_frames(3)
+	# Force a real repaint first. _visible_rects must describe the lines that
+	# are genuinely visible right now, not rectangles left over from an earlier
+	# layout or scroll position.
+	session.call("_refresh_gutter")
+	await _wait_frames(3)
+	var drawn: Dictionary = session.get("_visible_rects")
+	if not _expect(not drawn.is_empty(), "the native gutter custom-draw callback recorded real visible-line geometry"):
+		return
+	# Use whatever line actually carries a Git change right now. Earlier test
+	# phases legitimately leave this buffer edited, so the changed line is not
+	# necessarily line 3 any more.
+	var changed_lines: Array = (session.get("diff") as Dictionary).get("line_markers", {}).keys()
+	if not _expect(not changed_lines.is_empty(), "the changed buffer still has a Git line marker"):
+		return
+	var target_line := int(changed_lines[0])
+	# The headless editor is short, so scroll the changed line into view and let
+	# the gutter repaint before reading its rectangle.
+	editor.set_caret_line(target_line, false)
+	editor.set_caret_column(0, false)
+	editor.center_viewport_to_caret()
+	session.call("_refresh_gutter")
+	await _wait_frames(3)
+	drawn = session.get("_visible_rects")
+	if not _expect(drawn.has(target_line), "the scrolled-to changed line has a drawn Git gutter rect; line=" + str(target_line) + " drawn=" + str(drawn.keys())):
+		return
+	var gutter_rect: Rect2 = drawn[target_line]
+	if not _expect(gutter_rect.size.x > 0.0, "drawn Git gutter rect has a real width"):
+		return
+	# Godot's own line lookup cannot see the gutter at all. The custom gutter
+	# click signal is the supported stripe interaction and is exercised below.
+	var native_lookup: Vector2i = editor.get_line_column_at_pos(Vector2i(gutter_rect.get_center()), true, false)
+	_expect_equal(native_lookup, Vector2i(-1, -1), "get_line_column_at_pos() reports (-1, -1) inside the gutter")
+
+	var text_before: String = editor.text
+	session.call("_refresh_gutter")
+	_expect(not _object_has_property(session, "_hover_button"), "hover rollback Button is absent from the gutter session")
+	_expect(not _object_has_property(session, "_top_button"), "gutter-top rollback Button is absent from the gutter session")
+	_expect(not _object_has_property(session, "_hover_line"), "gutter session does not retain a per-line hover rollback state")
+
+	var motion := InputEventMouseMotion.new()
+	motion.position = gutter_rect.get_center()
+	motion.global_position = gutter_rect.get_center()
+	editor.gui_input.emit(motion)
+	await _wait_frames(2)
+	_expect(editor.find_children("GitSourceControlRollbackButton", "Button", true, false).is_empty() and editor.find_children("GitSourceControlGutterRollback", "Button", true, false).is_empty(), "REAL mouse motion over a changed line gutter shows no rollback Button")
+	var change_window: PopupPanel = session.get("_change_popup") as PopupPanel
+	_expect(not change_window.visible, "hovering a stripe alone does not open the change window")
+	_expect_equal(editor.text, text_before, "hovering the gutter never changes the editor buffer")
+
+	var gutter: int = int(session.get("_gutter_index"))
+	editor.gutter_clicked.emit(target_line, gutter)
+	await _wait_frames(3)
+	_expect(change_window.visible, "the real CodeEdit gutter click signal opens the change window")
+	if change_window.visible:
+		var rollback: Button = change_window.call("get_rollback_button") as Button
+		_expect(is_instance_valid(rollback) and rollback.is_visible_in_tree(), "the actual change window still has its rollback Button")
+		var close_button: Button = change_window.get("_close_button") as Button
+		close_button.emit_signal("pressed")
+		await _wait_frames(2)
+		_expect(not change_window.visible, "the change window Close button hides it again")
+
+	# Moving the mouse away leaves the editor without any hover controls.
+	var away := InputEventMouseMotion.new()
+	away.position = Vector2(gutter_rect.get_center().x, editor.size.y - 2.0)
+	away.global_position = away.position
+	editor.gui_input.emit(away)
+	await _wait_frames(2)
+	_expect(editor.find_children("GitSourceControlRollbackButton", "Button", true, false).is_empty() and editor.find_children("GitSourceControlGutterRollback", "Button", true, false).is_empty(), "moving the real mouse away leaves no rollback Button")
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "the real mouse hover and stripe-click regression never writes the controlled GDScript on disk")
+	session.call("_refresh_gutter")
+
+
+## Feature 2: coloured added/modified/deleted indicators. No rollback button is
+## drawn in the gutter; the editor rollback command remains available.
+func _test_gutter_indicators_and_rollback_command() -> void:
+	_begin_phase("coloured gutter indicators and rollback command without gutter buttons")
+	var context: Dictionary = await _open_script(CHANGED_PATH)
+	if context.is_empty():
+		_fatal = true
+		return
+	var editor: CodeEdit = context["editor"]
+	var session: RefCounted = context["session"]
+	EditorInterface.set_main_screen_editor("Script")
+	await _wait_frames(3)
+	_expect(not _object_has_property(session, "line_highlight_enabled"), "the whole-line highlight feature is gone; only the gutter stripe remains")
+	var gutter: int = int(session.get("_gutter_index"))
+	var drawn_rect := Rect2(Vector2(60.0, 100.0), Vector2(14.0, 24.0))
+	session.call("_draw_line", 3, gutter, drawn_rect)
+	await _wait_frames(1)
+	_expect(not _object_has_property(session, "_top_button"), "the always-visible gutter-top rollback Button is removed")
+	_expect(editor.find_children("GitSourceControlGutterRollback", "Button", true, false).is_empty(), "no gutter-top rollback Button remains in the CodeEdit")
+	_expect(not session.has_method("_draw_gutter_top_rollback_icon"), "the gutter-top rollback icon draw path is removed")
+
+	# The drawn indicators themselves. RenderingServer accepts these calls in
+	# Godot 4.8, so invoking the draw helpers proves the added/modified/deleted
+	# colours are really painted rather than merely computed.
+	var canvas: RID = editor.get_canvas_item()
+	var scale_factor: float = EditorInterface.get_editor_scale()
+	var modified_rect := Rect2(Vector2(60.0, 100.0), Vector2(14.0, 24.0))
+	session.call("_draw_change_strip", canvas, modified_rect, "modified", scale_factor)
+	session.call("_draw_change_strip", canvas, modified_rect, "added", scale_factor)
+	session.call("_draw_deletion_marker", canvas, modified_rect, scale_factor)
+	var color_added: Color = preload("res://addons/git_source_control/ui/git_colors.gd").color_for("added", true)
+	var color_modified: Color = preload("res://addons/git_source_control/ui/git_colors.gd").color_for("modified", true)
+	var color_deleted: Color = preload("res://addons/git_source_control/ui/git_colors.gd").color_for("deleted", true)
+	_expect(color_added.g > color_added.r and color_added.g > color_added.b, "added lines use a green colour")
+	_expect(color_modified.b > color_modified.r, "modified lines use a blue colour")
+	_expect(color_deleted.r > color_deleted.g and color_deleted.r > color_deleted.b, "deleted lines use a red colour")
+
+	# Start from the exact committed baseline so the expected rollback result is
+	# deterministic regardless of what earlier phases did to this buffer.
+	var reload_ready: bool = await _wait_until(func() -> bool: return session.get("baseline_loaded") == true, 4000, "baseline is loaded before the gutter-top rollback")
+	if not reload_ready:
+		return
+	var baseline_text: String = str(session.get("original_text"))
+	if not _expect_equal(baseline_text, CHANGED_BASELINE, "the changed script baseline is the committed content"):
+		return
+	editor.begin_complex_operation()
+	editor.remove_secondary_carets()
+	editor.select(0, 0, editor.get_line_count() - 1, editor.get_line(editor.get_line_count() - 1).length())
+	editor.insert_text_at_caret(CHANGED_WORKING)
+	editor.deselect()
+	editor.end_complex_operation()
+	await _wait_msec(250)
+	_expect_equal(editor.text, CHANGED_WORKING, "the buffer is reset to the controlled working content before the gutter-top rollback")
+	var changed_line := -1
+	for candidate in (session.get("diff") as Dictionary).get("line_markers", {}):
+		changed_line = int(candidate)
+		break
+	if not _expect(changed_line >= 0, "the reset buffer has a real Git line marker"):
+		return
+	editor.set_caret_line(changed_line, false)
+	editor.set_caret_column(0, false)
+	var text_before: String = editor.text
+	var expected_after: String = str(LineDiff.rollback(CHANGED_BASELINE, text_before, (session.get("diff") as Dictionary).get("hunks", [])[0]).get("text", ""))
+	var command_result: Dictionary = session.call("revert_at_gutter_top")
+	await _wait_frames(2)
+	_expect_equal(command_result.get("ok"), true, "Rollback First Change command succeeds without a gutter button")
+	_expect_equal(editor.text, expected_after, "Rollback First Change command rolls back the change at the caret")
+	_expect(editor.text != text_before, "Rollback First Change command actually changed the buffer")
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "Rollback First Change command never writes the controlled GDScript on disk")
+	editor.undo()
+	await _wait_msec(200)
+	_expect_equal(editor.text, text_before, "Rollback First Change command is undoable with CodeEdit.undo()")
+	var clean_context: Dictionary = await _open_script(CLEAN_PATH)
+	if not clean_context.is_empty():
+		var clean_editor: CodeEdit = clean_context["editor"]
+		_expect(clean_editor.find_children("GitSourceControlGutterRollback", "Button", true, false).is_empty(), "clean files also have no gutter-top rollback Button")
+
+
+## Feature 3: inline blame in gray after the selected line.
+func _test_inline_blame_on_selected_line() -> void:
+	_begin_phase("inline blame shows contributor, relative time, and commit message")
+	var context: Dictionary = await _open_script(CLEAN_PATH)
+	if context.is_empty():
+		_fatal = true
+		return
+	var editor: CodeEdit = context["editor"]
+	var session: RefCounted = context["session"]
+	if not _expect(session.get("inline_blame_enabled"), "inline blame is enabled by default"):
+		return
+	var blame_ready: bool = await _wait_until(func() -> bool: return session.get("blame_loaded") == true, 6000, "real git blame result arrives for the open script")
+	if not blame_ready:
+		return
+	var lines: Array = session.get("blame_lines")
+	_expect(lines.size() > 0, "real git blame produced per-line origins; actual lines=" + str(lines.size()))
+	if lines.is_empty():
+		return
+	var first: Dictionary = lines[0]
+	_expect_equal(int(first.get("line", 0)), 1, "blame line numbers are 1-based file lines")
+	_expect(not str(first.get("commit", "")).is_empty(), "blamed line records its real commit sha")
+	_expect(not str(first.get("summary", "")).is_empty(), "blamed line records its real commit summary")
+
+	# Selecting a line must show the gray origin text for exactly that line.
+	var line := 2
+	editor.set_caret_line(line, false)
+	editor.set_caret_column(0, false)
+	editor.select(line, 0, line, editor.get_line(line).length())
+	await _wait_frames(3)
+	_expect_equal(int(session.get("_blame_line")), line, "inline blame tracks the selected line")
+	var blame_text: String = str(session.call("get_blame_text"))
+	_expect(not blame_text.is_empty(), "inline blame produces real text for the selected line")
+	if not blame_text.is_empty():
+		_expect(blame_text.contains(","), "inline blame joins contributor, time, and commit message with commas; actual=" + blame_text)
+		_expect(blame_text.to_lower().contains("editor integration test"), "inline blame names the real contributor; actual=" + blame_text)
+		_expect(blame_text.to_lower().contains("controlled editor integration fixtures"), "inline blame shows the real commit message; actual=" + blame_text)
+		_expect(blame_text.to_lower().contains("ago") or blame_text.to_lower().contains("just now"), "inline blame shows a relative time; actual=" + blame_text)
+		_expect(not blame_text.contains("Not Committed Yet"), "an unmodified committed line is not reported as uncommitted; actual=" + blame_text)
+	_expect_equal(_read_disk(CLEAN_PATH), CLEAN_TEXT, "inline blame never writes the controlled GDScript on disk")
+
+	# A locally modified line still reports its last committed origin via HEAD.
+	var changed_context: Dictionary = await _open_script(CHANGED_PATH)
+	if not changed_context.is_empty():
+		var changed_editor: CodeEdit = changed_context["editor"]
+		var changed_session: RefCounted = changed_context["session"]
+		var changed_blame_ready: bool = await _wait_until(func() -> bool: return changed_session.get("blame_loaded") == true, 6000, "real git blame result arrives for the modified script")
+		if changed_blame_ready:
+			changed_editor.set_caret_line(3, false)
+			changed_editor.set_caret_column(0, false)
+			await _wait_frames(3)
+			var modified_blame: String = str(changed_session.call("get_blame_text"))
+			_expect(not modified_blame.is_empty(), "a locally modified line still shows blame text; actual=" + modified_blame)
+			_expect(modified_blame.to_lower().contains("controlled editor integration fixtures"), "a modified line falls back to the commit that last touched it; actual=" + modified_blame)
+
+	# Disabling inline blame clears the text again.
+	session.call("set_inline_blame_enabled", false)
+	await _wait_frames(1)
+	_expect_equal(str(session.call("get_blame_text")), "", "disabling inline blame clears the gray origin text")
+	session.call("set_inline_blame_enabled", true)
+	await _wait_frames(2)
+	_expect(not str(session.call("get_blame_text")).is_empty(), "re-enabling inline blame restores the gray origin text")
+
+
+## Feature 1: the Git Changes tab lists changed files and clicking opens them.
+func _test_changes_tab_and_open_file() -> void:
+	_begin_phase("Git Changes tab lists changed files and opens them in the editor")
+	_plugin.call("_show_changes_tab")
+	await _wait_frames(3)
+	var changes_panel: Control = _plugin.get("_changes_panel") as Control
+	if not _expect(is_instance_valid(changes_panel), "the plugin creates a Git Changes tab"):
+		return
+	_expect(changes_panel.is_inside_tree(), "Git Changes tab is added to the real editor")
+	_expect_equal(str(changes_panel.name), "Git Changes", "Git Changes tab uses its visible tab title as its node name")
+	_expect(changes_panel.is_visible_in_tree(), "Git Changes tab is visible when opened")
+	# The tab lives in the very dock that hosts Inspector, Signals, and Groups.
+	var inspector_container: TabContainer = null
+	var walk: Node = changes_panel.get_parent()
+	while walk != null:
+		if walk is TabContainer:
+			var candidate := walk as TabContainer
+			var titles: Array[String] = []
+			for index in range(candidate.get_tab_count()):
+				titles.append(candidate.get_tab_title(index))
+			if titles.has("Git Changes"):
+				inspector_container = candidate
+				break
+		walk = walk.get_parent()
+	if _expect(inspector_container != null, "the Git Changes tab sits in a real native TabContainer"):
+		var dock_titles: Array[String] = []
+		for index in range(inspector_container.get_tab_count()):
+			dock_titles.append(inspector_container.get_tab_title(index))
+		_expect(dock_titles.has("Inspector"), "the Git Changes tab shares its dock with Inspector; dock tabs=" + str(dock_titles))
+		_expect(dock_titles.has("Signals"), "the Git Changes tab shares its dock with Signals; dock tabs=" + str(dock_titles))
+		_expect(dock_titles.has("Groups"), "the Git Changes tab shares its dock with Groups; dock tabs=" + str(dock_titles))
+	var tree: Tree = changes_panel.get("_tree") as Tree
+	_expect(is_instance_valid(tree) and tree.is_inside_tree(), "Git Changes tab owns a real native Tree")
+
+	var ready: bool = await _wait_until(func() -> bool: return int(changes_panel.call("get_entry_count")) >= 4, 6000, "Git Changes tab receives the real repository status snapshot")
+	if not ready:
+		return
+	var entries: Array = changes_panel.call("get_entries")
+	_expect_equal(entries.size(), 4, "Git Changes tab lists exactly the four controlled changed files; actual=" + str(entries.size()))
+	var paths: Array = []
+	var codes: Dictionary = {}
+	for entry in entries:
+		paths.append(str(entry.get("path", "")))
+		codes[str(entry.get("path", ""))] = str(entry.get("display_code", ""))
+	paths.sort()
+	_expect_equal(paths, [CHANGED_PATH, DELETED_LINES_PATH, NEW_PATH, "res://scripts/to_delete.gd"], "Git Changes tab lists modified, deleted, and untracked files")
+	_expect_equal(codes.get(CHANGED_PATH), "M", "Git Changes tab marks a modified file with M")
+	_expect_equal(codes.get(NEW_PATH), "U", "Git Changes tab marks an untracked file with U")
+	_expect_equal(codes.get("res://scripts/to_delete.gd"), "D", "Git Changes tab marks a deleted file with D")
+	_expect_equal(tree.get_root().get_child_count(), entries.size(), "Git Changes tab tree renders one row per changed file")
+	var modified_color_item: TreeItem = _find_changes_item(tree, CHANGED_PATH)
+	var untracked_color_item: TreeItem = _find_changes_item(tree, NEW_PATH)
+	var dark_theme: bool = EditorInterface.get_editor_theme().get_color("font_color", "Editor").get_luminance() > 0.5
+	var expected_modified_color: Color = GitColors.color_for("modified", dark_theme)
+	var expected_untracked_color: Color = GitColors.color_for("untracked", dark_theme)
+	if _expect(modified_color_item != null and untracked_color_item != null, "modified and untracked rows are available for colour checks"):
+		_expect_equal(modified_color_item.get_text(1), "M", "modified row visibly displays M")
+		_expect_equal(untracked_color_item.get_text(1), "U", "untracked row visibly displays U")
+		_expect_equal(modified_color_item.get_custom_color(0), expected_modified_color, "modified filename uses the blue status font")
+		_expect_equal(modified_color_item.get_custom_color(1), expected_modified_color, "modified status letter uses the same blue font")
+		_expect_equal(untracked_color_item.get_custom_color(0), expected_untracked_color, "untracked filename uses the green status font")
+		_expect_equal(untracked_color_item.get_custom_color(1), expected_untracked_color, "untracked status letter uses the same green font")
+
+	# Clicking a row opens the file in the real script editor.
+	var changed_item: TreeItem = _find_changes_item(tree, CHANGED_PATH)
+	if not _expect(changed_item != null, "Git Changes tab has a row for the modified script"):
+		return
+	changed_item.select(0)
+	tree.emit_signal("item_mouse_selected", Vector2.ZERO, MOUSE_BUTTON_LEFT)
+	await _wait_frames(3)
+	var current: Script = _script_editor.get_current_script()
+	_expect(current != null and current.resource_path == CHANGED_PATH, "clicking a changed file opens it in the script editor; actual=" + (current.resource_path if current != null else "null"))
+	_expect_equal(_read_disk(CHANGED_PATH), CHANGED_WORKING, "opening a changed file from the Git Changes tab never writes it")
+
+	# The plugin's own open helper also handles a deleted file without crashing.
+	var deleted_exists: bool = FileAccess.file_exists(ProjectSettings.globalize_path("res://scripts/to_delete.gd"))
+	_expect(not deleted_exists, "the deleted fixture really is absent from disk")
+	_plugin.call("open_file_in_editor", "res://scripts/to_delete.gd", 0)
+	await _wait_frames(2)
+	_expect(not is_instance_valid(changes_panel) or changes_panel.is_inside_tree(), "opening a deleted file reports instead of breaking the tab")
+	var status_before_text_file: String = _last_editor_status
+	_plugin.call("open_file_in_editor", IGNORED_PATH, 0)
+	await _wait_frames(2)
+	_expect_equal(_last_editor_status, status_before_text_file, "opening a non-Godot text file does not produce a resource-loader error")
+
+	# Filtering narrows the list to matching files. Assigning LineEdit.text does
+	# not emit text_changed in Godot, so the signal the user's typing produces
+	# is emitted explicitly here.
+	var filter: LineEdit = changes_panel.get("_filter") as LineEdit
+	filter.text = "new_file"
+	filter.emit_signal("text_changed", "new_file")
+	await _wait_frames(2)
+	_expect_equal(tree.get_root().get_child_count(), 1, "the Git Changes filter narrows the list to matching files")
+	filter.text = ""
+	filter.emit_signal("text_changed", "")
+	await _wait_frames(2)
+	_expect_equal(tree.get_root().get_child_count(), entries.size(), "clearing the Git Changes filter restores every row")
+
+
+func _find_changes_item(tree: Tree, resource_path: String) -> TreeItem:
+	if not is_instance_valid(tree) or tree.get_root() == null:
+		return null
+	var item := tree.get_root().get_first_child()
+	while item != null:
+		var entry: Dictionary = item.get_metadata(0)
+		if str(entry.get("path", "")) == resource_path:
+			return item
+		item = item.get_next()
+	return null
 
 
 func _test_panel_and_settings() -> void:
@@ -999,6 +1433,8 @@ func _open_script(path: String) -> Dictionary:
 	var editor: CodeEdit = _editor_for_path(path)
 	var sessions: Dictionary = _gutter_manager.get("_sessions") as Dictionary
 	var session: RefCounted = sessions.get(editor.get_instance_id()) as RefCounted
+	if session != null and not session.notice.is_connected(_on_session_notice):
+		session.notice.connect(_on_session_notice)
 	var current_script: Script = _script_editor.get_current_script()
 	_expect(current_script != null and current_script.resource_path == path, "EditorInterface.edit_script makes the exact controlled GDScript current")
 	return {"editor": editor, "session": session}
@@ -1103,6 +1539,14 @@ func _expect_diff(value: Variant, line_markers: Dictionary, deleted_markers: Dic
 	for index in range(mini(hunks.size(), hunk_kinds.size())):
 		var hunk: Dictionary = hunks[index]
 		_expect_equal(hunk.get("kind"), hunk_kinds[index], label + ": hunk kind %d" % index)
+
+
+func _changed_segment_text(entry: Dictionary) -> String:
+	var result := ""
+	for segment in entry.get("segments", []):
+		if bool(segment.get("changed", false)):
+			result += str(segment.get("text", ""))
+	return result
 
 
 func _replace_buffer_line(editor: CodeEdit, line: int, replacement: String) -> bool:
@@ -1431,6 +1875,10 @@ func _on_baseline_ready(path: String, request_id: int, result: Dictionary) -> vo
 
 func _on_editor_status_changed(message: String) -> void:
 	_last_editor_status = message
+
+
+func _on_session_notice(message: String, is_error: bool) -> void:
+	_session_notices.append({"message": message, "is_error": is_error})
 
 
 func _on_watchdog(run_id: int) -> void:

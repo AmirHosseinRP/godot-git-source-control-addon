@@ -6,6 +6,8 @@ signal settings_changed(settings: Dictionary)
 var _settings := {}
 var _gutters: CheckBox
 var _filesystem: CheckBox
+var _changes_tab: CheckBox
+var _inline_blame: CheckBox
 var _untracked: CheckBox
 var _ignored: CheckBox
 var _baseline: OptionButton
@@ -22,7 +24,7 @@ func _init() -> void:
 	content.add_theme_constant_override("separation", 8)
 	add_child(content)
 	var introduction := Label.new()
-	introduction.text = "Git gutter and FileSystem status — Godot 4.8"
+	introduction.text = "Git gutter, inline blame, and FileSystem status — Godot 4.8"
 	introduction.add_theme_font_size_override("font_size", 18)
 	content.add_child(introduction)
 	_gutters = CheckBox.new()
@@ -31,6 +33,12 @@ func _init() -> void:
 	_filesystem = CheckBox.new()
 	_filesystem.text = "Show status badges in the FileSystem dock"
 	content.add_child(_filesystem)
+	_changes_tab = CheckBox.new()
+	_changes_tab.text = "Show the Git Changes tab next to Inspector, Signals, and Groups"
+	content.add_child(_changes_tab)
+	_inline_blame = CheckBox.new()
+	_inline_blame.text = "Show contributor, time, and commit message after the selected line"
+	content.add_child(_inline_blame)
 	_untracked = CheckBox.new()
 	_untracked.text = "Show untracked files as added lines (U)"
 	content.add_child(_untracked)
@@ -70,7 +78,7 @@ func _init() -> void:
 	interval_row.add_child(_interval)
 	content.add_child(interval_row)
 	var help := Label.new()
-	help.text = "Install Git and keep it on PATH, or set its full path above. The project can be anywhere inside a Git working tree.\n\nRollback changes only the editor buffer and supports Ctrl+Z. It never runs git reset or git checkout, and never stages or commits files."
+	help.text = "Install Git and keep it on PATH, or set its full path above. The project can be anywhere inside a Git working tree.\n\nRollback changes only the editor buffer and supports Ctrl+Z. It never runs git reset or git checkout, and never stages or commits files.\n\nInline blame reads git blame for the selected line only. It needs at least one commit in the repository."
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	help.modulate = Color(0.75, 0.78, 0.84, 1.0)
 	content.add_child(help)
@@ -81,6 +89,8 @@ func configure(settings: Dictionary) -> void:
 	_settings = settings.duplicate(true)
 	_gutters.button_pressed = bool(settings.get("gutters_enabled", true))
 	_filesystem.button_pressed = bool(settings.get("filesystem_enabled", true))
+	_changes_tab.button_pressed = bool(settings.get("changes_tab_enabled", true))
+	_inline_blame.button_pressed = bool(settings.get("inline_blame_enabled", true))
 	_untracked.button_pressed = bool(settings.get("show_untracked", true))
 	_ignored.button_pressed = bool(settings.get("show_ignored", false))
 	_baseline.select(1 if settings.get("baseline", "index") == "head" else 0)
@@ -97,6 +107,8 @@ func popup_settings() -> void:
 func _on_confirmed() -> void:
 	_settings["gutters_enabled"] = _gutters.button_pressed
 	_settings["filesystem_enabled"] = _filesystem.button_pressed
+	_settings["changes_tab_enabled"] = _changes_tab.button_pressed
+	_settings["inline_blame_enabled"] = _inline_blame.button_pressed
 	_settings["show_untracked"] = _untracked.button_pressed
 	_settings["show_ignored"] = _ignored.button_pressed
 	_settings["baseline"] = "head" if _baseline.selected == 1 else "index"
